@@ -61,6 +61,39 @@ describe('send receipts', () => {
     assert.equal(pending(), 0);
   });
 
+  it('does not accept two different final message IDs for the same request', async () => {
+    const { api, eventWrapper, pending } = testApi(notify => {
+      notify(SendStatusType.KSEND_STATUS_SUCCESS);
+      void eventWrapper.dispatcherListener('NodeIKernelMsgListener', 'onMsgInfoListUpdate', [
+        { guildId: '1', sendStatus: SendStatusType.KSEND_STATUS_SUCCESS, msgId: '43' },
+      ]);
+      return { result: 0 };
+    });
+    await assert.rejects(api.sendMsg(group, []), /冲突/);
+    assert.equal(pending(), 0);
+  });
+
+  it('times out a stuck recovery lookup and never sends when it resolves late', async () => {
+    let calls = 0;
+    const { api, pending } = testApi(() => {
+      calls++;
+      return { result: 1 };
+    });
+    for (let i = 0; i < 3; i++) await assert.rejects(api.sendMsg(group, []));
+    await vi.advanceTimersByTimeAsync(60_000);
+    let release!: (id: string) => void;
+    api.generateMsgUniqueId = () => new Promise<string>(resolve => { release = resolve; });
+    const check = assert.rejects(api.sendMsg(group, [], 20), /准备超时/);
+    await vi.advanceTimersByTimeAsync(20);
+    await check;
+    release('4');
+    await vi.advanceTimersByTimeAsync(100);
+    assert.equal(api.delivery.snapshot().state, 'paused');
+    assert.equal(calls, 3);
+    assert.equal(pending(), 0);
+    assert.equal(vi.getTimerCount(), 0);
+  });
+
   it('recognizes explicit failure without waiting for the timeout', async () => {
     const { api, pending } = testApi(notify => {
       notify(SendStatusType.KSEND_STATUS_FAILED);

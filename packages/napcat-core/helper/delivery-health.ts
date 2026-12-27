@@ -30,7 +30,7 @@ export class DeliveryHealth {
     return this.failures === 0;
   }
 
-  async track<T> (send: () => Promise<T>, warn: (message: string) => void): Promise<T> {
+  async track<T> (send: (isCurrent: () => boolean) => Promise<T>, warn: (message: string) => void): Promise<T> {
     if (this.probing || Date.now() < this.blockedUntil) {
       throw new Error('发送已暂停，本次消息不会排队或补发');
     }
@@ -39,7 +39,7 @@ export class DeliveryHealth {
     if (probe) this.probing = true;
     const generation = this.generation;
     try {
-      const result = await send();
+      const result = await send(() => generation === this.generation);
       if (generation === this.generation) {
         this.last = 'confirmed';
         this.failures = 0;

@@ -244,13 +244,34 @@ export class NTQQMsgApi {
     return this.context.session.getMsgService().getTempChatInfo(chatType, peerUid);
   }
 
+  // Bound preflight independently of native callbacks. A late lookup cannot resume the send.
+  private async prepareBefore<T> (deadline: number, lookup: () => Promise<T>): Promise<T> {
+    const remaining = deadline - Date.now();
+    const error = new NTEventError('timeout', '发送准备超时，已取消发送');
+    if (remaining <= 0) throw error;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const expired = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(error), remaining);
+      });
+      return await Promise.race([lookup(), expired]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   async sendMsg (peer: Peer, msgElements: SendMessageElement[], timeout = 10000): Promise<RawMessage> {
-    return this.delivery.track(async () => {
-      if (peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP && peer.guildId) {
-        const member = await this.core.apis.GroupApi.getGroupMember(peer.guildId, peer.peerUid);
-        if (member) await this.PrepareTempChat(peer.peerUid, peer.guildId, member.nick);
+    return this.delivery.track(async isCurrent => {
+      const deadline = Date.now() + timeout;
+      const source = peer.guildId;
+      if (peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP && source) {
+        const member = await this.prepareBefore(deadline, () => this.core.apis.GroupApi.getGroupMember(source, peer.peerUid));
+        if (member) await this.prepareBefore(deadline, () => this.PrepareTempChat(peer.peerUid, source, member.nick));
       }
-      const msgId = await this.generateMsgUniqueId(peer.chatType);
+      const msgId = await this.prepareBefore(deadline, () => this.generateMsgUniqueId(peer.chatType));
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new NTEventError('timeout', '发送准备超时，已取消发送');
+      if (!isCurrent()) throw new Error('发送已暂停，已取消尚未提交的请求');
       if (!msgId || msgId === '0') throw new Error('无法生成有效消息编号');
       const target = { ...peer, guildId: msgId };
       let noSequence = false;
@@ -268,6 +289,9 @@ export class NTQQMsgApi {
               if (record.sendStatus === SendStatusType.KSEND_STATUS_FAILED) failed = true;
               if (record.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS_NOSEQ) noSequence = true;
               if (record.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS && record.msgId && record.msgId !== '0') {
+                if (confirmed && confirmed.msgId !== record.msgId) {
+                  throw new NTEventError('conflict', '同一请求收到不同消息编号，按超时处理');
+                }
                 confirmed = record;
               }
             }
@@ -275,7 +299,7 @@ export class NTQQMsgApi {
             return !!confirmed;
           },
           1,
-          timeout,
+          remaining,
           true // require both a successful call and its matching final status
         );
       } catch (error) {

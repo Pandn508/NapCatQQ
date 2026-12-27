@@ -114,6 +114,21 @@ describe('group member lookup', () => {
     expect(callNoListenerEvent).not.toHaveBeenCalled();
   });
 
+  test('missing or invalid temporary chat metadata never invents a source group', async () => {
+    for (const reply of [
+      { result: 1 }, { result: 0 }, { result: 0, tmpChatInfo: { groupCode: '42-invalid' } },
+    ]) {
+      const api = new OneBotMsgApi(undefined as never, {
+        apis: { MsgApi: { getTempChatInfo: async () => reply } },
+      } as never);
+      const message = { sender: {} };
+      await (api as unknown as { handleTempGroupMessage (r: unknown, m: unknown): Promise<void>; })
+        .handleTempGroupMessage(message, { senderUid: 'u_test' });
+      expect(message).not.toHaveProperty('group_id');
+      expect(message.sender).not.toHaveProperty('group_id');
+    }
+  });
+
   test('temp messages look up the sender in the source group instead of using the sender QQ as group', async () => {
     const getGroupMember = vi.fn().mockResolvedValue(member('u_temp', '3680714873', 'temp sender'));
     const msgApi = new OneBotMsgApi(undefined as never, {
