@@ -1,7 +1,7 @@
 import { ChatType, GetFileListParam, Peer, RawMessage, SendMessageElement, SendStatusType } from '@/napcat-core/types';
 import { GroupFileInfoUpdateItem, InstanceContext, NapCatCore, NodeIKernelMsgService } from '@/napcat-core/index';
 import { GeneralCallResult } from '@/napcat-core/services/common';
-import { DeliveryHealth } from '../helper/delivery-health';
+import { DeliveryBlocked, DeliveryHealth, type DeliveryTicket } from '../helper/delivery-health';
 import { NTEventError } from '../helper/event';
 
 export class NTQQMsgApi {
@@ -244,10 +244,21 @@ export class NTQQMsgApi {
     return this.context.session.getMsgService().getTempChatInfo(chatType, peerUid);
   }
 
+  private matchesTarget (record: RawMessage, peer: Peer) {
+    return (!record.peerUid || record.peerUid === peer.peerUid) &&
+      (record.chatType == null || record.chatType === peer.chatType) &&
+      (!record.senderUid || !this.core.selfInfo?.uid || record.senderUid === this.core.selfInfo.uid) &&
+      (!record.senderUin || record.senderUin === '0' || !this.core.selfInfo?.uin || record.senderUin === this.core.selfInfo.uin);
+  }
+
+  private verifySession () {
+    if (this.core.selfInfo?.online === false) throw new DeliveryBlocked('账号离线，发送已暂停');
+  }
+
   // Bound preflight independently of native callbacks. A late lookup cannot resume the send.
   private async prepareBefore<T> (deadline: number, lookup: () => Promise<T>): Promise<T> {
     const remaining = deadline - Date.now();
-    const error = new NTEventError('timeout', '发送准备超时，已取消发送');
+    const error = new DeliveryBlocked('发送准备超时，已取消发送');
     if (remaining <= 0) throw error;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -260,18 +271,26 @@ export class NTQQMsgApi {
     }
   }
 
-  async sendMsg (peer: Peer, msgElements: SendMessageElement[], timeout = 10000): Promise<RawMessage> {
-    return this.delivery.track(async isCurrent => {
-      const deadline = Date.now() + timeout;
+  async sendMsg (peer: Peer, msgElements: SendMessageElement[], timeout = 10000, ticket = this.delivery.enter(timeout)): Promise<RawMessage> {
+    this.verifySession();
+    const key = peer.chatType + ':' + peer.peerUid;
+    return this.delivery.track(async (isCurrent, probe) => {
+      const deadline = Math.min(ticket.deadline, ticket.started + timeout, Date.now() + (probe ? 10_000 : timeout));
       const source = peer.guildId;
-      if (peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP && source) {
+      if (peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP) {
+        if (!source) throw new DeliveryBlocked('无法确认临时会话来源，已取消发送');
         const member = await this.prepareBefore(deadline, () => this.core.apis.GroupApi.getGroupMember(source, peer.peerUid));
-        if (member) await this.prepareBefore(deadline, () => this.PrepareTempChat(peer.peerUid, source, member.nick));
+        if (!member) throw new DeliveryBlocked('无法核对来源群成员，已取消发送');
+        const prepared = await this.prepareBefore(deadline, () => this.PrepareTempChat(peer.peerUid, source, member.nick));
+        if (prepared && typeof prepared === 'object' && 'result' in prepared && prepared.result !== 0) {
+          throw new DeliveryBlocked('临时会话准备失败，已取消发送');
+        }
       }
       const msgId = await this.prepareBefore(deadline, () => this.generateMsgUniqueId(peer.chatType));
       const remaining = deadline - Date.now();
-      if (remaining <= 0) throw new NTEventError('timeout', '发送准备超时，已取消发送');
-      if (!isCurrent()) throw new Error('发送已暂停，已取消尚未提交的请求');
+      this.verifySession();
+      if (remaining <= 0) throw new DeliveryBlocked('发送准备超时，已取消发送');
+      if (!isCurrent()) throw new DeliveryBlocked('发送已暂停，已取消尚未提交的请求');
       if (!msgId || msgId === '0') throw new Error('无法生成有效消息编号');
       const target = { ...peer, guildId: msgId };
       let noSequence = false;
@@ -286,6 +305,9 @@ export class NTQQMsgApi {
             let failed = false;
             for (const record of records) {
               if (record.guildId !== msgId) continue;
+              if (!this.matchesTarget(record, peer)) {
+                throw new NTEventError('conflict', '发送回执对象冲突，按超时处理，请勿重复发送');
+              }
               if (record.sendStatus === SendStatusType.KSEND_STATUS_FAILED) failed = true;
               if (record.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS_NOSEQ) noSequence = true;
               if (record.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS && record.msgId && record.msgId !== '0') {
@@ -295,7 +317,8 @@ export class NTQQMsgApi {
                 confirmed = record;
               }
             }
-            if (failed) throw new NTEventError('failed', 'QQ 返回消息发送失败');
+            if (failed && (confirmed || noSequence)) throw new NTEventError('conflict', '发送状态冲突，按超时处理');
+            if (failed) throw new NTEventError('failed', 'QQ 返回消息发送失败，按未确认超时处理，请勿重发');
             return !!confirmed;
           },
           1,
@@ -309,55 +332,61 @@ export class NTQQMsgApi {
         if (noSequence && error instanceof NTEventError && error.kind === 'timeout') {
           throw new NTEventError('no_sequence', '发送确认超时，未取得序列号，请勿重复发送');
         }
+        if (noSequence || !(error instanceof NTEventError)) {
+          throw new NTEventError('conflict', '发送状态冲突，按超时处理，请勿重发');
+        }
         throw error;
       }
       if (!confirmed) throw new NTEventError('timeout', '发送结果未确认，按超时处理');
       return confirmed;
-    }, message => this.context.logger.logWarn(message));
+    }, message => this.context.logger.logWarn(message), key, ticket);
   }
 
   async generateMsgUniqueId (chatType: number) {
     return this.context.session.getMsgService().generateMsgUniqueId(chatType, this.context.session.getMSFService().getServerTime());
   }
 
-  async forwardMsg (srcPeer: Peer, destPeer: Peer, msgIds: string[]) {
+  async forwardMsg (srcPeer: Peer, destPeer: Peer, msgIds: string[], ticket = this.delivery.enter()) {
+    this.verifySession();
+    this.delivery.checkDirect(ticket, destPeer);
     return this.context.session.getMsgService().forwardMsg(msgIds, srcPeer, [destPeer], new Map());
   }
 
-  async multiForwardMsg (srcPeer: Peer, destPeer: Peer, msgIds: string[]): Promise<RawMessage> {
-    const msgInfos = msgIds.map(id => {
-      return { msgId: id, senderShowName: this.core.selfInfo.nick };
-    });
-    const [, msgList] = await this.core.eventWrapper.callNormalEventV2(
-      'NodeIKernelMsgService/multiForwardMsgWithComment',
-      'NodeIKernelMsgListener/onMsgInfoListUpdate',
-      [
-        msgInfos,
-        srcPeer,
-        destPeer,
-        [],
-        new Map(),
-      ],
-      () => true,
-      (msgRecords) => msgRecords.some(
-        msgRecord => msgRecord.peerUid === destPeer.peerUid &&
-          msgRecord.senderUid === this.core.selfInfo.uid
-      )
-    );
-    for (const msg of msgList) {
-      const arkElement = msg.elements.find(ele => ele.arkElement);
-      if (!arkElement) {
-        continue;
-      }
-      const forwardData: { app: string; } = JSON.parse(arkElement.arkElement?.bytesData ?? '');
-      if (forwardData.app !== 'com.tencent.multimsg') {
-        continue;
-      }
-      if (msg.peerUid === destPeer.peerUid && msg.senderUid === this.core.selfInfo.uid) {
-        return msg;
-      }
-    }
-    throw new Error('转发消息超时');
+  async multiForwardMsg (srcPeer: Peer, destPeer: Peer, msgIds: string[], ticket: DeliveryTicket = this.delivery.enter()): Promise<RawMessage> {
+    const key = destPeer.chatType + ':' + destPeer.peerUid;
+    return this.delivery.track(async isCurrent => {
+      const deadline = Math.min(ticket.deadline, Date.now() + 5000);
+      const token = await this.prepareBefore(deadline, () => this.generateMsgUniqueId(destPeer.chatType));
+      if (!token || token === '0' || !isCurrent() || Date.now() >= deadline) throw new DeliveryBlocked('转发已过期');
+      this.verifySession();
+      const msgInfos = msgIds.map(msgId => ({ msgId, senderShowName: this.core.selfInfo.nick }));
+      let confirmed: RawMessage | undefined;
+      await this.core.eventWrapper.callNormalEventV2(
+        'NodeIKernelMsgService/multiForwardMsgWithComment',
+        'NodeIKernelMsgListener/onMsgInfoListUpdate',
+        [msgInfos, srcPeer, { ...destPeer, guildId: token }, [], new Map()],
+        ret => !!ret && typeof ret === 'object' && 'result' in ret && ret.result === 0,
+        records => {
+          for (const record of records) {
+            // Some native versions do not echo a per-request token. Never attribute a
+            // same-peer message to this request without a correlation key.
+            if (record.guildId !== token) continue;
+            if (!this.matchesTarget(record, destPeer) || record.sendStatus === SendStatusType.KSEND_STATUS_FAILED ||
+                (confirmed && record.msgId !== confirmed.msgId)) {
+              throw new NTEventError('conflict', '转发回执冲突，按超时处理');
+            }
+            if (record.sendStatus !== SendStatusType.KSEND_STATUS_SUCCESS || !record.msgId || record.msgId === '0') continue;
+            if (record.elements.some(element => {
+              try { return JSON.parse(element.arkElement?.bytesData || '{}').app === 'com.tencent.multimsg'; }
+              catch { return false; }
+            })) confirmed = record;
+          }
+          return !!confirmed;
+        }, 1, deadline - Date.now(), true
+      );
+      if (!confirmed) throw new NTEventError('timeout', '转发未确认，按超时处理');
+      return confirmed;
+    }, message => this.context.logger.logWarn(message), key, ticket);
   }
 
   async markAllMsgAsRead () {

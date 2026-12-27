@@ -1,6 +1,7 @@
 import { OneBotAction } from '@/napcat-onebot/action/OneBotAction';
 import { ActionName } from '@/napcat-onebot/action/router';
-import { ChatType, Peer, ElementType } from 'napcat-core/types';
+import { ElementType } from 'napcat-core/types';
+import { ContextMode, exclusiveTarget } from '@/napcat-onebot/helper/message-target';
 import fs from 'fs';
 import { uriToLocalFile } from 'napcat-common/src/file';
 import { SendMessageContext } from '@/napcat-onebot/api';
@@ -35,15 +36,15 @@ export default class GoCQHTTPUploadGroupFile extends OneBotAction<GoCQHTTPUpload
   override returnExample = GoCQHTTPActionsExamples.UploadGroupFile.response;
 
   async _handle (payload: GoCQHTTPUploadGroupFilePayload): Promise<GoCQHTTPUploadGroupFileResponse> {
+    const delivery = this.core.apis.MsgApi.delivery;
+    const ticket = delivery.enter();
+    const peer = await delivery.prepare(ticket, () => exclusiveTarget(this.core, payload, ContextMode.Group));
+    delivery.check(ticket, peer);
     let file = payload.file;
     if (fs.existsSync(file)) {
       file = `file://${file}`;
     }
     const downloadResult = await uriToLocalFile(this.core.NapCatTempPath, file);
-    const peer: Peer = {
-      chatType: ChatType.KCHATTYPEGROUP,
-      peerUid: payload.group_id.toString(),
-    };
     if (!downloadResult.success) {
       throw new Error(downloadResult.errMsg);
     }
@@ -55,7 +56,7 @@ export default class GoCQHTTPUploadGroupFile extends OneBotAction<GoCQHTTPUpload
     if (!downloadResult.isLocal) {
       msgContext.deleteAfterSentFiles.push(downloadResult.path);
     }
-    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, [sendFileEle], msgContext.deleteAfterSentFiles);
+    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, [sendFileEle], msgContext.deleteAfterSentFiles, undefined, ticket);
 
     const fileElement = returnMsg.elements.find(ele => ele.elementType === ElementType.FILE);
     return {

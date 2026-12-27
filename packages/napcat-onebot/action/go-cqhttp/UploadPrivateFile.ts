@@ -1,10 +1,10 @@
 import { OneBotAction } from '@/napcat-onebot/action/OneBotAction';
 import { ActionName } from '@/napcat-onebot/action/router';
-import { ChatType, Peer, SendFileElement, ElementType } from 'napcat-core/types';
+import { SendFileElement, ElementType } from 'napcat-core/types';
 import fs from 'fs';
 import { uriToLocalFile } from 'napcat-common/src/file';
 import { SendMessageContext } from '@/napcat-onebot/api';
-import { ContextMode, createContext } from '@/napcat-onebot/action/msg/SendMsg';
+import { ContextMode, exclusiveTarget } from '@/napcat-onebot/helper/message-target';
 import { Static, Type } from '@sinclair/typebox';
 import { GoCQHTTPActionsExamples } from '../example/GoCQHTTPActionsExamples';
 
@@ -33,19 +33,11 @@ export default class GoCQHTTPUploadPrivateFile extends OneBotAction<GoCQHTTPUplo
   override payloadExample = GoCQHTTPActionsExamples.UploadPrivateFile.payload;
   override returnExample = GoCQHTTPActionsExamples.UploadPrivateFile.response;
 
-  async getPeer (payload: GoCQHTTPUploadPrivateFilePayload): Promise<Peer> {
-    if (payload.user_id) {
-      const peerUid = await this.core.apis.UserApi.getUidByUinV2(payload.user_id.toString());
-      if (!peerUid) {
-        throw new Error(`私聊${payload.user_id}不存在`);
-      }
-      const isBuddy = await this.core.apis.FriendApi.isBuddy(peerUid);
-      return { chatType: isBuddy ? ChatType.KCHATTYPEC2C : ChatType.KCHATTYPETEMPC2CFROMGROUP, peerUid };
-    }
-    throw new Error('缺少参数 user_id');
-  }
-
   async _handle (payload: GoCQHTTPUploadPrivateFilePayload): Promise<GoCQHTTPUploadPrivateFileResponse> {
+    const delivery = this.core.apis.MsgApi.delivery;
+    const ticket = delivery.enter();
+    const peer = await delivery.prepare(ticket, () => exclusiveTarget(this.core, payload, ContextMode.Private));
+    delivery.check(ticket, peer);
     let file = payload.file;
     if (fs.existsSync(file)) {
       file = `file://${file}`;
@@ -56,16 +48,14 @@ export default class GoCQHTTPUploadPrivateFile extends OneBotAction<GoCQHTTPUplo
     }
 
     const msgContext: SendMessageContext = {
-      peer: await createContext(this.core, {
-        user_id: payload.user_id.toString(),
-      }, ContextMode.Private),
+      peer,
       deleteAfterSentFiles: [],
     };
     const sendFileEle: SendFileElement = await this.obContext.apis.FileApi.createValidSendFileElement(msgContext, downloadResult.path, payload.name, '', payload.upload_file, downloadResult.isLocal);
     if (!downloadResult.isLocal) {
       msgContext.deleteAfterSentFiles.push(downloadResult.path);
     }
-    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(await this.getPeer(payload), [sendFileEle], msgContext.deleteAfterSentFiles);
+    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, [sendFileEle], msgContext.deleteAfterSentFiles, undefined, ticket);
 
     const fileElement = returnMsg.elements.find(ele => ele.elementType === ElementType.FILE);
     return {

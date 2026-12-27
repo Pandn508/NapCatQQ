@@ -78,7 +78,8 @@ export class NapCatOneBot11Adapter {
   public apis: ApiListType;
   networkManager: OB11NetworkManager;
   actions: ActionMap;
-  private readonly bootTime = Date.now() / 1000;
+  private readonly bootTime = Math.floor(Date.now() / 1000);
+  private readonly received = new Map<string, number>();
   recallEventCache = new Map<string, NodeJS.Timeout>();
   private readonly reportedRecallEventCache = new Map<string, true>();
   private readonly processingRecallEvents = new Map<string, Promise<void>>();
@@ -557,6 +558,16 @@ export class NapCatOneBot11Adapter {
   }
 
   private async emitMsg (message: RawMessage) {
+    // The same message can arrive on both normal and online-file listeners.
+    if (message.msgId && message.msgId !== '0') {
+      const key = JSON.stringify([this.core.selfInfo.uin, message.chatType, message.peerUid || message.peerUin,
+        message.senderUid || message.senderUin, message.msgId]);
+      const now = Date.now();
+      if ((this.received.get(key) ?? 0) > now) return;
+      this.received.delete(key);
+      this.received.set(key, now + 600_000);
+      if (this.received.size > 8192) this.received.delete(this.received.keys().next().value!);
+    }
     this.context.logger.logDebug('收到新消息 RawMessage', message);
     await Promise.allSettled([
       this.handleMsg(message),

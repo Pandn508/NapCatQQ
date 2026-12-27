@@ -16,6 +16,9 @@ class SendGroupMsg extends SendMsgBase {
     if (payload.message_type !== undefined && payload.message_type !== 'group') {
       return { valid: false, message: '发送接口与消息类型不一致' };
     }
+    if (payload.user_id != null && payload.message_type !== 'group') {
+      return { valid: false, message: '群发送目标不明确，请只提供 group_id' };
+    }
     delete payload.user_id;
     payload.message_type = 'group';
     return super.check(payload);

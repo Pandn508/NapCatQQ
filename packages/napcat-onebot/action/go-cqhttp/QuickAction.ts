@@ -7,6 +7,7 @@ import { OB11MessageMixTypeSchema } from '@/napcat-onebot/types/message';
 
 const SenderSchema = Type.Object({
   user_id: Type.String({ description: '用户ID' }),
+  group_id: Type.Optional(Type.Number({ description: '临时会话来源群号' })),
   nickname: Type.String({ description: '昵称' }),
   sex: Type.Optional(Type.String({ description: '性别' })),
   age: Type.Optional(Type.Number({ description: '年龄' })),
@@ -71,8 +72,6 @@ export class GoCQHTTPHandleQuickAction extends OneBotAction<GoCQHTTPHandleQuickA
   override returnExample = GoCQHTTPActionsExamples.QuickAction.response;
 
   async _handle (payload: GoCQHTTPHandleQuickActionPayload): Promise<void> {
-    this.obContext.apis.QuickActionApi
-      .handleQuickOperation(payload.context, payload.operation)
-      .catch(e => this.core.context.logger.logError(e));
+    await this.obContext.apis.QuickActionApi.handleQuickOperation(payload.context, payload.operation);
   }
 }

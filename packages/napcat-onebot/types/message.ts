@@ -456,6 +456,7 @@ export type OB11MessageNodePlain = OB11MessageNode & {
 
 // 返回数据接口定义
 export interface OB11Return<DataType> {
+  delivery?: 'uncertain' | 'paused' | 'not_sent' | 'failed';
   status: string;
   retcode: number;
   data: DataType;

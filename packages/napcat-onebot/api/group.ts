@@ -290,7 +290,7 @@ export class OneBotGroupApi {
   }
 
   async parseGroupUploadFileEvene (msg: RawMessage, element: FileElement, elementWrapper: MessageElement) {
-    return new OB11GroupUploadNoticeEvent(
+    const event = new OB11GroupUploadNoticeEvent(
       this.core,
       parseInt(msg.peerUid), parseInt(msg.senderUin || ''),
       {
@@ -303,6 +303,7 @@ export class OneBotGroupApi {
         busid: element.fileBizId ?? 0,
       }
     );
+    return Object.assign(event, { message_id: msg.id });
   }
 
   async parseGroupElement (msg: RawMessage, element: TipGroupElement, elementWrapper: GrayTipElement) {

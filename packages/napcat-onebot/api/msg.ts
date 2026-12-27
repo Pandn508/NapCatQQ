@@ -1,3 +1,4 @@
+import type { DeliveryTicket } from '@/napcat-core/helper/delivery-health';
 import { FileNapCatOneBotUUID } from 'napcat-common/src/file-uuid';
 import { MessageUnique } from 'napcat-common/src/message-unique';
 import {
@@ -677,19 +678,21 @@ export class OneBotMsgApi {
         replyMsgPeer = context.peer;
       } else if (id) {
         // 降级使用 id
-        const replyMsgM = MessageUnique.getMsgIdAndPeerByShortId(parseInt(id));
-        if (!replyMsgM) {
-          this.core.context.logger.logWarn('回复消息不存在', id);
-          return undefined;
+        if (!/^-?[1-9]\d*$/.test(String(id)) || !Number.isSafeInteger(Number(id))) throw new Error('引用编号无效');
+        const replyMsgM = MessageUnique.getMsgIdAndPeerByShortId(Number(id));
+        if (!replyMsgM || replyMsgM.Peer.chatType !== context.peer.chatType || replyMsgM.Peer.peerUid !== context.peer.peerUid) {
+          throw new Error('引用消息不存在或不属于当前会话');
         }
         replyMsg = (await this.core.apis.MsgApi.getMsgsByMsgId(
           replyMsgM.Peer, [replyMsgM.MsgId])).msgList[0];
+        if (replyMsg?.msgId !== replyMsgM.MsgId) throw new Error('引用消息编号不匹配');
         replyMsgPeer = replyMsgM.Peer;
       } else {
-        this.core.context.logger.logWarn('回复消息缺少id或seq参数');
-        return undefined;
+        throw new Error('回复消息缺少 id 或 seq');
       }
 
+      if (!replyMsg || (seq && String(replyMsg.msgSeq) !== String(seq)) ||
+          (replyMsg.peerUid && replyMsg.peerUid !== context.peer.peerUid)) throw new Error('无法确认引用消息');
       return replyMsg && replyMsgPeer
         ? {
           elementType: ElementType.REPLY,
@@ -1188,15 +1191,28 @@ export class OneBotMsgApi {
   private async handleTempGroupMessage (resMsg: OB11Message, msg: RawMessage) {
     resMsg.sub_type = 'group';
     resMsg.temp_source = 0;
-    const ret = await this.core.apis.MsgApi.getTempChatInfo(ChatType.KCHATTYPETEMPC2CFROMGROUP, msg.senderUid);
-    const code = ret.result === 0 ? ret.tmpChatInfo?.groupCode : undefined;
+    resMsg.sender.nickname ||= '临时会话';
+    // Optional metadata must not hold up subsequent inbound messages or invent a source.
+    const optional = async <T>(read: () => Promise<T>) => {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        return await Promise.race([read(), new Promise<undefined>(resolve => {
+          timer = setTimeout(() => resolve(undefined), 1500);
+        })]);
+      } catch { return undefined; }
+      finally { clearTimeout(timer); }
+    };
+    const ret = await optional(() => this.core.apis.MsgApi.getTempChatInfo(ChatType.KCHATTYPETEMPC2CFROMGROUP, msg.senderUid));
+    const info = ret?.result === 0 ? ret.tmpChatInfo : undefined;
+    if (info?.peerUid && info.peerUid !== msg.senderUid) return;
+    if (info?.chatType != null && info.chatType !== msg.chatType) return;
+    const code = info?.groupCode;
     const groupId = Number(code);
-    // Do not invent a source group when QQ cannot resolve the temporary session.
     if (!code || !/^[1-9]\d*$/.test(String(code)) || !Number.isSafeInteger(groupId)) return;
     resMsg.group_id = groupId;
     resMsg.sender.group_id = groupId;
-    const member = await this.core.apis.GroupApi.getGroupMember(String(code), msg.senderUid || msg.senderUin);
-    resMsg.sender.nickname = member?.nick ?? member?.cardName ?? '临时会话';
+    const member = await optional(() => this.core.apis.GroupApi.getGroupMember(String(code), msg.senderUid || msg.senderUin));
+    resMsg.sender.nickname = member?.nick ?? member?.cardName ?? resMsg.sender.nickname;
   }
 
   private async parseMessageSegments (msg: RawMessage, parseMultMsg: boolean, disableGetUrl: boolean = false, quick_reply: boolean = false): Promise<OB11MessageData[]> {
@@ -1278,15 +1294,22 @@ export class OneBotMsgApi {
           deleteAfterSentFiles,
           usePacketVideoMetadata: options.usePacketVideoMetadata,
         }
-      )?.catch(undefined);
+      );
       callResultList.push(callResult);
     }
-    const ret = await Promise.all(callResultList);
+    const ret = await Promise.all(callResultList).catch(error => {
+      void Promise.allSettled(callResultList).then(() => cleanTaskQueue.addFiles(deleteAfterSentFiles, 0));
+      throw error;
+    });
     const sendElements: SendMessageElement[] = ret.filter(ele => !!ele);
+    if (sendElements.length !== callResultList.length) {
+      cleanTaskQueue.addFiles(deleteAfterSentFiles, 0);
+      throw new Error('消息片段不完整，已取消发送');
+    }
     return { sendElements, deleteAfterSentFiles };
   }
 
-  async sendMsgWithOb11UniqueId (peer: Peer, sendElements: SendMessageElement[], deleteAfterSentFiles: string[], timeoutOverride?: number) {
+  async sendMsgWithOb11UniqueId (peer: Peer, sendElements: SendMessageElement[], deleteAfterSentFiles: string[], timeoutOverride?: number, ticket?: DeliveryTicket) {
     if (!sendElements.length) {
       throw new Error('消息体无法解析, 请检查是否发送了不支持的消息类型');
     }
@@ -1315,8 +1338,8 @@ export class OneBotMsgApi {
       timeout = calculateTimeout(timeoutConfig, totalSize, timeoutConfig.uploadSpeedKBps);
     }
     try {
-      const returnMsg = await this.core.apis.MsgApi.sendMsg(peer, sendElements, timeout);
-      if (!returnMsg) throw new Error('发送消息失败');
+      const returnMsg = await this.core.apis.MsgApi.sendMsg(peer, sendElements, timeout, ticket);
+      if (!returnMsg) throw new Error('发送结果未知，按超时处理');
       returnMsg.id = MessageUnique.createUniqueMsgId({
         chatType: peer.chatType,
         guildId: '',
@@ -1338,6 +1361,11 @@ export class OneBotMsgApi {
       //     await Promise.all(deletePromises);
       // }, 60000);
     }
+  }
+
+  async prepareSendElements (ticket: DeliveryTicket, messages: OB11MessageData[], peer: Peer) {
+    return this.core.apis.MsgApi.delivery.prepare(ticket, () => this.createSendElements(messages, peer),
+      result => cleanTaskQueue.addFiles(result.deleteAfterSentFiles, 0));
   }
 
   private async handleOb11FileLikeMessage (

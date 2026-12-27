@@ -8,6 +8,8 @@ interface InternalMapKey {
 }
 
 export class NTEventError extends Error {
+  // A native call may already have crossed the delivery boundary.
+  readonly delivery = 'uncertain';
   constructor (readonly kind: 'timeout' | 'rejected' | 'conflict' | 'failed' | 'no_sequence', message: string) {
     super(message);
   }

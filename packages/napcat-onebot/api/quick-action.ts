@@ -27,8 +27,7 @@ export class OneBotQuickActionApi {
 
   async handleQuickOperation (eventContext: QuickActionEvent, quickAction: QuickAction) {
     if (eventContext.post_type === 'message') {
-      await this.handleMsg(eventContext as OB11Message, quickAction)
-        .catch(e => this.core.context.logger.logError(e));
+      await this.handleMsg(eventContext as OB11Message, quickAction);
     }
     if (eventContext.post_type === 'request') {
       const friendRequest = eventContext as unknown as OB11FriendRequestEvent;
@@ -45,41 +44,42 @@ export class OneBotQuickActionApi {
 
   async handleMsg (msg: OB11Message, quickAction: QuickAction) {
     const reply = quickAction.reply;
-    if (msg.message_type !== 'private' && msg.message_type !== 'group') throw new Error('缺少有效的消息类型');
-    const peerContextMode = msg.message_type === 'private' ? ContextMode.Private : ContextMode.Group;
-    const peer: Peer = await createContext(this.core, {
-      group_id: msg.group_id?.toString(),
-      user_id: msg.user_id?.toString(),
-    }, peerContextMode);
-
-    if (reply) {
-      // let group: Group | undefined;
-      let replyMessage: OB11MessageData[] = [];
-
-      if (msg.message_type === 'group') {
-        // group = await core.apis.GroupApi.getGroup(msg.group_id!.toString());
-        replyMessage.push({
-          type: 'reply',
-          data: {
-            id: msg.message_id.toString(),
-          },
-        } as OB11MessageReply);
-        if ((quickAction as QuickActionGroupMessage).at_sender) {
-          replyMessage.push({
-            type: 'at',
-            data: {
-              qq: msg.user_id.toString(),
-            },
-          } as OB11MessageAt);
-        }
-      }
-      replyMessage = replyMessage.concat(normalize(reply, quickAction.auto_escape));
-      const {
-        sendElements,
-        deleteAfterSentFiles,
-      } = await this.obContext.apis.MsgApi.createSendElements(replyMessage, peer);
-      this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, sendElements, deleteAfterSentFiles).then().catch(e => this.core.context.logger.logError(e));
+    if (!reply) return;
+    const delivery = this.core.apis.MsgApi.delivery;
+    const ticket = delivery.enter();
+    if (String(msg.self_id) !== String(this.core.selfInfo.uin)) throw new Error('快捷回复账号不一致');
+    if (msg.sender?.user_id != null && String(msg.user_id) !== String(msg.sender.user_id)) {
+      throw new Error('快捷回复发送者不一致');
     }
+    if (msg.message_type !== 'private' && msg.message_type !== 'group') throw new Error('缺少有效的消息类型');
+    const source = msg.message_type === 'private' && msg.sub_type === 'group' ? msg.sender?.group_id : undefined;
+    if (source != null && msg.group_id != null && String(source) !== String(msg.group_id)) {
+      throw new Error('快捷回复临时会话来源不一致');
+    }
+    const peerContextMode = msg.message_type === 'private' ? ContextMode.Private : ContextMode.Group;
+    const peer: Peer = await delivery.prepare(ticket, () => createContext(this.core, {
+      group_id: (msg.group_id ?? source)?.toString(),
+      user_id: msg.user_id?.toString(),
+    }, peerContextMode));
+
+    const replyMessage: OB11MessageData[] = [];
+    if (msg.message_type === 'group') {
+      replyMessage.push({
+        type: 'reply',
+        data: { id: msg.message_id.toString() },
+      } as OB11MessageReply);
+      if ((quickAction as QuickActionGroupMessage).at_sender) {
+        replyMessage.push({
+          type: 'at',
+          data: { qq: msg.user_id.toString() },
+        } as OB11MessageAt);
+      }
+    }
+    delivery.check(ticket, peer);
+    const { sendElements, deleteAfterSentFiles } = await this.obContext.apis.MsgApi.prepareSendElements(
+      ticket, replyMessage.concat(normalize(reply, quickAction.auto_escape)), peer
+    );
+    await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, sendElements, deleteAfterSentFiles, undefined, ticket);
   }
 
   async findNotify (flag: string) {

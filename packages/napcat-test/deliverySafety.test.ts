@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it, vi } from 'vitest';
 import { NTQQMsgApi } from '../napcat-core/apis/msg';
 import { DeliveryHealth } from '../napcat-core/helper/delivery-health';
-import { NTEventWrapper } from '../napcat-core/helper/event';
+import { NTEventError, NTEventWrapper } from '../napcat-core/helper/event';
 import { ChatType, SendStatusType, type Peer } from '../napcat-core/types/msg';
 import { ContextMode, createContext } from '../napcat-onebot/helper/message-target';
 
@@ -88,10 +88,33 @@ describe('send receipts', () => {
     await check;
     release('4');
     await vi.advanceTimersByTimeAsync(100);
-    assert.equal(api.delivery.snapshot().state, 'paused');
+    assert.equal(api.delivery.snapshot().paused_targets, 0);
+    assert.equal(api.delivery.good, true);
     assert.equal(calls, 3);
     assert.equal(pending(), 0);
     assert.equal(vi.getTimerCount(), 0);
+  });
+
+  it('does not invite fallback after NOSEQ followed by failure or a late success', async () => {
+    const { api, pending } = testApi(notify => {
+      notify(SendStatusType.KSEND_STATUS_SUCCESS_NOSEQ);
+      notify(SendStatusType.KSEND_STATUS_FAILED);
+      notify(SendStatusType.KSEND_STATUS_SUCCESS);
+      return { result: 0 };
+    });
+    await assert.rejects(api.sendMsg(group, []), (error: NTEventError) =>
+      error.kind === 'conflict' && error.delivery === 'uncertain');
+    assert.equal(pending(), 0);
+  });
+
+  it('does not accept a matching token for a different destination', async () => {
+    const { api, eventWrapper } = testApi(() => {
+      void eventWrapper.dispatcherListener('NodeIKernelMsgListener', 'onMsgInfoListUpdate', [
+        { guildId: '1', peerUid: '80002', sendStatus: SendStatusType.KSEND_STATUS_SUCCESS, msgId: '42' },
+      ]);
+      return { result: 0 };
+    });
+    await assert.rejects(api.sendMsg(group, []), /冲突/);
   });
 
   it('recognizes explicit failure without waiting for the timeout', async () => {
@@ -134,7 +157,7 @@ describe('send receipts', () => {
   it('reclaims requests on sync and async errors', async () => {
     for (const fail of [() => { throw new Error('sync'); }, () => Promise.reject(new Error('async'))]) {
       const { api, pending } = testApi(fail);
-      await assert.rejects(api.sendMsg(group, []), /sync/);
+      await assert.rejects(api.sendMsg(group, []), (error: NTEventError) => error.delivery === 'uncertain');
       assert.equal(pending(), 0);
       assert.equal(vi.getTimerCount(), 0);
     }
@@ -218,5 +241,101 @@ describe('private destination safety', () => {
     const friend = await createContext(targetCore('u_friend', true), both, ContextMode.Private);
     assert.equal(friend.chatType, ChatType.KCHATTYPEC2C);
     assert.equal(friend.peerUid, 'u_friend');
+  });
+});
+
+describe('scoped delivery', () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+  const quiet = () => {};
+  const fail = async () => { throw new NTEventError('rejected', 'denied'); };
+  const timeout = async () => { throw new NTEventError('timeout', 'timeout'); };
+
+  it('isolates one chat and blocks old lookups even after a successful fresh probe', async () => {
+    const health = new DeliveryHealth();
+    const old = health.enter(120_000);
+    for (let i = 0; i < 3; i++) await assert.rejects(health.track(fail, quiet, 'A'));
+    const during = health.enter(120_000);
+    assert.equal(health.snapshot().paused_targets, 1);
+    assert.equal(health.good, true);
+    await assert.rejects(health.track(async () => 1, quiet, 'A'), /暂停/);
+    assert.equal(await health.track(async () => 2, quiet, 'B'), 2);
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(await health.track(async () => 3, quiet, 'A'), 3);
+    for (const ticket of [old, during]) await assert.rejects(health.track(async () => 0, quiet, 'A', ticket), /暂停/);
+  });
+
+  it('only pauses the account after failures on independent destinations', async () => {
+    const health = new DeliveryHealth();
+    const old = health.enter(120_000);
+    for (const key of ['A', 'A', 'B']) await assert.rejects(health.track(timeout, quiet, key));
+    assert.equal(health.snapshot().state, 'paused');
+    assert.throws(() => health.enter(), /暂停/);
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(health.snapshot().state, 'awaiting_probe');
+    assert.throws(() => health.check(old));
+    assert.equal(await health.track(async () => 1, quiet, 'C'), 1);
+    assert.equal(health.snapshot().state, 'healthy');
+  });
+
+  it('bounds pre-core preparation, including resolving late after a disconnect', async () => {
+    const health = new DeliveryHealth();
+    let resolve!: () => void;
+    const blocked = () => new Promise<void>(ok => { resolve = ok; });
+    const before = health.enter();
+    const task = assert.rejects(health.prepare(health.enter(5), blocked), /超时/);
+    await vi.advanceTimersByTimeAsync(5);
+    await task;
+    health.invalidate();
+    resolve();
+    assert.throws(() => health.check(before));
+    assert.equal(vi.getTimerCount(), 0);
+  });
+
+  it('bounds in-flight sends without queuing the excess', async () => {
+    const health = new DeliveryHealth();
+    const done: Array<() => void> = [];
+    const requests = Array.from({ length: 17 }, () => health.track(() => new Promise<void>(resolve => done.push(resolve)), quiet, 'A'));
+    assert.equal(done.length, 4);
+    for (const resolve of done) resolve();
+    const results = await Promise.allSettled(requests);
+    assert.equal(results.filter(item => item.status === 'rejected').length, 13);
+    assert.equal(health.snapshot().state, 'healthy');
+  });
+});
+
+describe('merged forward correlation', () => {
+  it('never applies a different request’s receipt or ignores a native rejection', async () => {
+    vi.useFakeTimers();
+    try {
+      let id = 0;
+      let listener!: { onMsgInfoListUpdate: (batch: unknown[]) => void };
+      const service = {
+        addKernelMsgListener (value: typeof listener) { listener = value; },
+        generateMsgUniqueId: () => String(++id),
+        multiForwardMsgWithComment: () => ({ result: id === 3 ? 1 : 0 }),
+      };
+      const session = { getMsgService: () => service, getMSFService: () => ({ getServerTime: () => '0' }) };
+      const eventWrapper = new NTEventWrapper(session as never);
+      const api = new NTQQMsgApi({ session, logger: { logWarn () {} } } as never, {
+        eventWrapper, selfInfo: { online: true, uid: 'u_self' },
+      } as never);
+      const forward = () => api.multiForwardMsg(group, group, ['1']);
+      const first = forward();
+      const second = assert.rejects(forward(), /Timeout/);
+      await vi.advanceTimersByTimeAsync(1);
+      const receipt = {
+        ...group, senderUid: 'u_self', msgId: '891', sendStatus: SendStatusType.KSEND_STATUS_SUCCESS,
+        elements: [{ arkElement: { bytesData: '{"app":"com.tencent.multimsg"}' } }],
+      };
+      listener.onMsgInfoListUpdate([{ ...receipt, guildId: '1' }]);
+      assert.equal((await first).msgId, '891');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await second;
+      await assert.rejects(forward(), (error: NTEventError) => error.kind === 'rejected');
+      assert.equal(vi.getTimerCount(), 0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

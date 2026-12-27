@@ -1,3 +1,4 @@
+import type { DeliveryTicket } from '@/napcat-core/helper/delivery-health';
 import {
   OB11MessageData,
   OB11MessageDataType,
@@ -87,11 +88,14 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
   }
 
   async base_handle (payload: SendMsgPayload, contextMode: ContextMode = ContextMode.Normal): Promise<ReturnDataType> {
-    const peer = await createContext(this.core, {
+    const delivery = this.core.apis.MsgApi.delivery;
+    const ticket = delivery.enter(payload.timeout);
+    const peer = await delivery.prepare(ticket, () => createContext(this.core, {
       message_type: payload.message_type,
-      user_id: payload.user_id?.toString(),
-      group_id: payload.group_id?.toString(),
-    }, contextMode);
+      user_id: payload.user_id,
+      group_id: payload.group_id,
+    }, contextMode));
+    delivery.check(ticket, peer);
 
     const messages = normalize(
       payload.message,
@@ -101,14 +105,9 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     const nodeMessages = messages.filter(isNode);
     if (nodeMessages.length > 0) {
       const packetMode = this.core.apis.PacketApi.packetStatus;
-      let returnMsgAndResId: { message: RawMessage | null, res_id?: string; } | null;
-      try {
-        returnMsgAndResId = packetMode
-          ? await this.handleForwardedNodesPacket(peer, nodeMessages, payload.source, payload.news, payload.summary, payload.prompt)
-          : await this.handleForwardedNodes(peer, nodeMessages);
-      } catch (e: unknown) {
-        throw Error(packetMode ? `发送伪造合并转发消息失败: ${(e as Error)?.stack}` : `发送合并转发消息失败: ${(e as Error)?.stack}`);
-      }
+      const returnMsgAndResId = packetMode
+        ? await this.handleForwardedNodesPacket(peer, nodeMessages, ticket, payload.source, payload.news, payload.summary, payload.prompt)
+        : await this.handleForwardedNodes(peer, nodeMessages, ticket);
       if (!returnMsgAndResId) {
         throw Error('发送合并转发消息失败：returnMsgAndResId 为空！');
       }
@@ -122,7 +121,7 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
         // 对gocq的forward_id进行兼容
         const resId = returnMsgAndResId.res_id!;
         return { message_id: msgShortId!, res_id: resId, forward_id: resId };
-      } else if (returnMsgAndResId.res_id && !returnMsgAndResId.message) {
+      } else {
         throw Error(`发送转发消息（res_id：${returnMsgAndResId.res_id} 失败`);
       }
     } else {
@@ -135,9 +134,20 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     // log("send msg:", peer, sendElements)
 
     const { sendElements, deleteAfterSentFiles } = await this.obContext.apis.MsgApi
-      .createSendElements(messages, peer);
-    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, sendElements, deleteAfterSentFiles, payload.timeout);
+      .prepareSendElements(ticket, messages, peer);
+    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, sendElements, deleteAfterSentFiles, payload.timeout, ticket);
     return { message_id: returnMsg.id! };
+  }
+
+  private resolveNode (id: string | number) {
+    if (!/^-?[1-9]\d*$/.test(String(id))) throw new Error('转发编号无效');
+    if (typeof id === 'number' && !Number.isSafeInteger(id)) throw new Error('转发编号精度不足');
+    const n = Number(id);
+    const short = n >= -2147483648 && n <= 2147483647 ? MessageUnique.getMsgIdAndPeerByShortId(n) : undefined;
+    const raw = MessageUnique.getPeerByMsgId(String(id));
+    if (short && raw && (short.MsgId !== raw.MsgId || short.Peer.chatType !== raw.Peer.chatType ||
+        short.Peer.peerUid !== raw.Peer.peerUid)) throw new Error('转发编号存在歧义');
+    return short ?? raw;
   }
 
   private async uploadForwardedNodesPacket (msgPeer: Peer, messageNodes: OB11MessageNode[], source?: string, news?: {
@@ -158,8 +168,7 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     const innerMsg: Array<{ uuid: string, packetMsg?: PacketMsg[], actionMsgBody?: UploadForwardMsgParams['actionMsgBody']; }> = [];
     for (const node of messageNodes) {
       if (dp >= 3) {
-        this.core.context.logger.logWarn('转发消息深度超过3层，将停止解析！');
-        break;
+        throw new Error('转发消息嵌套过深，已取消整条转发');
       }
       if (!node.data.id) {
         const OB11Data = normalize(node.type === OB11MessageDataType.node ? node.data.content : node);
@@ -167,6 +176,7 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
 
         const subNodeMessages = OB11Data.filter(isNode);
         if (subNodeMessages.length > 0) {
+          if (subNodeMessages.length !== OB11Data.length) throw new Error('转发节点包含不兼容内容');
           const uploadReturnData = await this.uploadForwardedNodesPacket(msgPeer, subNodeMessages, node.data.source, node.data.news, node.data.summary, node.data.prompt, {
             user_id: (node.data.user_id ?? node.data.uin)?.toString() ?? parentMeta?.user_id ?? this.core.selfInfo.uin,
             nickname: (node.data.nickname || node.data.name) ?? parentMeta?.nickname ?? 'QQ用户',
@@ -190,6 +200,7 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
           delFiles.push(...sendElementsCreateReturn.deleteAfterSentFiles);
         }
 
+        if (!sendElements.length) throw new Error('转发节点内容为空');
         const packetMsgElements: rawMsgWithSendMsg = {
           senderUin: Number((node.data.user_id ?? node.data.uin) ?? parentMeta?.user_id) || +this.core.selfInfo.uin,
           senderName: (node.data.nickname || node.data.name) ?? parentMeta?.nickname ?? 'QQ用户',
@@ -203,14 +214,16 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
         packetMsg.push(transformedMsg);
       } else if (node.data.id) {
         const id = node.data.id;
-        const nodeMsg = MessageUnique.getMsgIdAndPeerByShortId(+id) || MessageUnique.getPeerByMsgId(id);
+        const nodeMsg = this.resolveNode(id);
         if (!nodeMsg) {
-          this.core.context.logger.logError('转发消息失败，未找到消息', id);
-          continue;
+          throw new Error('转发节点不存在，已取消整条转发');
         }
         const msg = (await this.core.apis.MsgApi.getMsgsByMsgId(nodeMsg.Peer, [nodeMsg.MsgId])).msgList[0];
         this.core.context.logger.logDebug(`handleForwardedNodesPacket[PureRaw] 开始转换 ${stringifyWithBigInt(msg)}`);
-        if (msg) {
+        if (!msg || msg.msgId !== nodeMsg.MsgId || msg.chatType !== nodeMsg.Peer.chatType || msg.peerUid !== nodeMsg.Peer.peerUid) {
+          throw new Error('无法确认转发节点来源');
+        }
+        {
           const msgCache = await this.core.apis.FileApi.downloadRawMsgMedia([msg]);
           delFiles.push(...msgCache);
           const transformedMsg = this.core.apis.PacketApi.pkt.msgConverter.rawMsgToPacketMsg(msg, msgPeer);
@@ -240,8 +253,8 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
                     innerMsg.push({ uuid: action.actionCommand, actionMsgBody: action.actionData.msgBody });
                   }
                 }
-              } catch (e) {
-                this.core.context.logger.logError(`获取合并转发内层消息失败: ${(e as Error)?.stack}`);
+              } catch {
+                throw new Error('无法取得内层转发内容，已取消整条转发');
               }
             }
           }
@@ -249,7 +262,7 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
           packetMsg.push(transformedMsg);
         }
       } else {
-        this.core.context.logger.logDebug(`handleForwardedNodesPacket 跳过元素 ${stringifyWithBigInt(node)}`);
+        throw new Error('无法识别转发节点');
       }
     }
     if (packetMsg.length === 0) {
@@ -286,7 +299,7 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     };
   }
 
-  private async handleForwardedNodesPacket (msgPeer: Peer, messageNodes: OB11MessageNode[], source?: string, news?: {
+  private async handleForwardedNodesPacket (msgPeer: Peer, messageNodes: OB11MessageNode[], ticket: DeliveryTicket, source?: string, news?: {
     text: string;
   }[], summary?: string, prompt?: string): Promise<{
     message: RawMessage | null,
@@ -296,11 +309,11 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     const res_id = uploadReturnData?.res_id;
     const finallySendElements = uploadReturnData?.finallySendElements;
     if (!finallySendElements) throw Error('转发消息失败，生成节点为空');
-    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(msgPeer, [finallySendElements], uploadReturnData.deleteAfterSentFiles || []).catch(() => undefined);
+    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(msgPeer, [finallySendElements], uploadReturnData.deleteAfterSentFiles || [], undefined, ticket);
     return { message: returnMsg ?? null, res_id: res_id! };
   }
 
-  private async handleForwardedNodes (destPeer: Peer, messageNodes: OB11MessageNode[]): Promise<{
+  private async handleForwardedNodes (destPeer: Peer, messageNodes: OB11MessageNode[], ticket: DeliveryTicket): Promise<{
     message: RawMessage | null,
     res_id?: string;
   }> {
@@ -313,10 +326,9 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
       const nodeId = messageNode.data.id;
       if (nodeId) {
         // 对Msgid和OB11ID混用情况兜底
-        const nodeMsg = MessageUnique.getMsgIdAndPeerByShortId(parseInt(nodeId)) || MessageUnique.getPeerByMsgId(nodeId);
+        const nodeMsg = this.resolveNode(nodeId);
         if (!nodeMsg) {
-          this.core.context.logger.logError('转发消息失败，未找到消息', nodeId);
-          continue;
+          throw new Error('转发节点不存在，已取消整条转发');
         }
         nodeMsgIds.push(nodeMsg.MsgId);
       } else {
@@ -327,10 +339,9 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
           const subNodeMessages = OB11Data.filter(isNode);
           if (subNodeMessages.length !== 0) {
             if (subNodeMessages.length !== OB11Data.length) {
-              this.core.context.logger.logError('子消息中包含非node消息 跳过不合法部分');
-              continue;
+              throw new Error('转发内容混合了不同类型的节点');
             }
-            const nodeMsg = await this.handleForwardedNodes(selfPeer, subNodeMessages);
+            const nodeMsg = await this.handleForwardedNodes(selfPeer, subNodeMessages, ticket);
             if (nodeMsg) {
               nodeMsgIds.push(nodeMsg.message!.msgId);
               MessageUnique.createUniqueMsgId(selfPeer, nodeMsg.message!.msgId);
@@ -353,19 +364,15 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
           ).map(e => [e]);
 
           const AllElement: SendMessageElement[][] = [MixElement, ...SingleElement].filter(e => e !== undefined && e.length !== 0);
-          const MsgNodeList: Promise<RawMessage | undefined>[] = [];
-          for (const sendElementsSplitElement of AllElement) {
-            MsgNodeList.push(this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(selfPeer, sendElementsSplitElement, []).catch(() => undefined));
+          if (!AllElement.length) throw new Error('转发节点内容为空');
+          for (const part of AllElement) {
+            const record = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(selfPeer, part, [], undefined, ticket);
+            nodeMsgIds.push(record.msgId);
+            MessageUnique.createUniqueMsgId(selfPeer, record.msgId);
           }
-          (await Promise.allSettled(MsgNodeList)).map((result) => {
-            if (result.status === 'fulfilled' && result.value) {
-              nodeMsgIds.push(result.value.msgId);
-              MessageUnique.createUniqueMsgId(selfPeer, result.value.msgId);
-            }
-            return result;
-          });
-        } catch (e: unknown) {
-          this.core.context.logger.logDebug('生成转发消息节点失败', (e as Error).stack);
+        } catch (error) {
+          this.core.context.logger.logDebug('生成转发节点失败，已取消转发');
+          throw error;
         }
       }
     }
@@ -376,13 +383,15 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     for (const msgId of nodeMsgIds) {
       const nodeMsgPeer = MessageUnique.getPeerByMsgId(msgId);
       if (!nodeMsgPeer) {
-        this.core.context.logger.logError('转发消息失败，未找到消息', msgId);
-        continue;
+        throw new Error('无法确认转发来源');
       }
       const nodeMsg = (await this.core.apis.MsgApi.getMsgsByMsgId(nodeMsgPeer.Peer, [msgId])).msgList[0];
-      if (nodeMsg) {
+      if (!nodeMsg || nodeMsg.msgId !== msgId || nodeMsg.chatType !== nodeMsgPeer.Peer.chatType || nodeMsg.peerUid !== nodeMsgPeer.Peer.peerUid) {
+        throw new Error('转发节点不完整');
+      }
+      {
         srcPeer = srcPeer ?? { chatType: nodeMsg.chatType, peerUid: nodeMsg.peerUid };
-        if (srcPeer.peerUid !== nodeMsg.peerUid) {
+        if (srcPeer.chatType !== nodeMsg.chatType || srcPeer.peerUid !== nodeMsg.peerUid) {
           needSendSelf = true;
         }
         nodeMsgArray.push(nodeMsg);
@@ -392,51 +401,26 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     let retMsgIds: string[] = [];
     if (needSendSelf) {
       for (const [, msg] of nodeMsgArray.entries()) {
-        if (msg.peerUid === this.core.selfInfo.uid) {
+        if (msg.chatType === selfPeer.chatType && msg.peerUid === this.core.selfInfo.uid) {
           retMsgIds.push(msg.msgId);
           continue;
         }
-        const ClonedMsg = await this.cloneMsg(msg);
-        if (ClonedMsg) retMsgIds.push(ClonedMsg.msgId);
+        const cloned = await this.cloneMsg(msg, ticket);
+        retMsgIds.push(cloned.msgId);
       }
     } else {
       retMsgIds = nodeMsgIds;
     }
-    if (retMsgIds.length === 0) throw Error('转发消息失败，生成节点为空');
-    try {
-      this.core.context.logger.logDebug('开发转发', srcPeer, destPeer, retMsgIds);
-      return {
-        message: await this.core.apis.MsgApi.multiForwardMsg(srcPeer!, destPeer, retMsgIds),
-      };
-    } catch (e: unknown) {
-      this.core.context.logger.logError('forward failed', (e as Error)?.stack);
-      return {
-        message: null,
-      };
-    }
+    if (!retMsgIds.length || !srcPeer) throw new Error('转发消息为空');
+    return {
+      message: await this.core.apis.MsgApi.multiForwardMsg(needSendSelf ? selfPeer : srcPeer, destPeer, retMsgIds, ticket),
+    };
   }
 
-  async cloneMsg (msg: RawMessage): Promise<RawMessage | undefined> {
-    const selfPeer = {
-      chatType: ChatType.KCHATTYPEC2C,
-      peerUid: this.core.selfInfo.uid,
-    };
-    // msg 为待克隆消息
-    const sendElements: SendMessageElement[] = [];
-
-    for (const element of msg.elements) {
-      sendElements.push(element as SendMessageElement);
-    }
-
-    if (sendElements.length === 0) {
-      this.core.context.logger.logDebug('需要clone的消息无法解析，将会忽略掉', msg);
-    }
-    try {
-      return await this.core.apis.MsgApi.sendMsg(selfPeer, sendElements);
-    } catch (e: unknown) {
-      this.core.context.logger.logError((e as Error)?.stack, '克隆转发消息失败,将忽略本条消息', msg);
-      return undefined;
-    }
+  async cloneMsg (msg: RawMessage, ticket: DeliveryTicket): Promise<RawMessage> {
+    const selfPeer = { chatType: ChatType.KCHATTYPEC2C, peerUid: this.core.selfInfo.uid };
+    if (!msg.elements.length) throw new Error('转发节点缺少内容');
+    return this.core.apis.MsgApi.sendMsg(selfPeer, msg.elements as SendMessageElement[], undefined, ticket);
   }
 }
 export default class SendMsg extends SendMsgBase {

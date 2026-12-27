@@ -3,6 +3,8 @@ import { PacketSendAvailableDepends } from '@/napcat-onebot/action/packet/GetPac
 import { Static, Type } from '@sinclair/typebox';
 
 import { PacketActionsExamples } from '../example/PacketActionsExamples';
+import { checkDirectDelivery, resolveUserUid, targetId } from '@/napcat-onebot/helper/message-target';
+import { ChatType } from '@/napcat-core/types/msg';
 
 export const SendPokePayloadSchema = Type.Object({
   group_id: Type.Optional(Type.String({ description: '群号' })),
@@ -21,16 +23,20 @@ export class SendPokeBase extends PacketSendAvailableDepends<SendPokePayload, vo
   override returnExample = PacketActionsExamples.SendPoke.response;
 
   async _handle (payload: SendPokePayload) {
-    // 这里的 !! 可以传入空字符串 忽略这些数据有利用接口统一接口
-    const target_id = payload.target_id?.toString() || payload.user_id?.toString();
-    const peer_id = payload.group_id?.toString() || payload.user_id?.toString();
-
-    const is_group = !!payload.group_id;
-    if (!target_id || !peer_id) {
-      throw new Error('请检查参数，缺少 user_id 或 group_id');
+    const delivery = this.core.apis.MsgApi.delivery;
+    const ticket = delivery.enter();
+    const group = payload.group_id == null ? undefined : targetId(payload.group_id);
+    if (this.actionName === ActionName.FriendPoke && group) throw new Error('私聊戳一戳不接受群号');
+    if (this.actionName === ActionName.GroupPoke && !group) throw new Error('群戳一戳缺少群号');
+    const user = targetId(payload.user_id);
+    if (payload.target_id && targetId(payload.target_id) !== user) {
+      throw new Error('戳一戳目标不一致');
     }
-
-    await this.core.apis.PacketApi.pkt.operation.SendPoke(is_group, +peer_id, +target_id);
+    const peer = group
+      ? { chatType: ChatType.KCHATTYPEGROUP, peerUid: group }
+      : { chatType: ChatType.KCHATTYPEC2C, peerUid: await delivery.prepare(ticket, () => resolveUserUid(this.core, user)) };
+    checkDirectDelivery(this.core, ticket, peer);
+    await this.core.apis.PacketApi.pkt.operation.SendPoke(!!group, Number(group ?? user), Number(user));
   }
 }
 
@@ -39,6 +45,7 @@ export class SendPoke extends SendPokeBase {
 }
 export class GroupPoke extends SendPokeBase {
   override actionName = ActionName.GroupPoke;
+  override payloadExample = { group_id: '123456', user_id: '123456789' };
 }
 export class FriendPoke extends SendPokeBase {
   override actionName = ActionName.FriendPoke;

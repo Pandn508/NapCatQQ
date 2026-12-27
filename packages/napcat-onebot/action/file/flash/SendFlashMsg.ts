@@ -1,7 +1,8 @@
 import { OneBotAction } from '@/napcat-onebot/action/OneBotAction';
 import { ActionName } from '@/napcat-onebot/action/router';
 import { Static, Type } from '@sinclair/typebox';
-import { ChatType, Peer } from 'napcat-core/types';
+import { checkDirectDelivery, exclusiveTarget } from '@/napcat-onebot/helper/message-target';
+import { NTEventError } from '@/napcat-core/helper/event';
 
 export const SendFlashMsgPayloadSchema = Type.Object({
   fileset_id: Type.String({ description: '文件集 ID' }),
@@ -27,24 +28,18 @@ export class SendFlashMsg extends OneBotAction<SendFlashMsgPayload, any> {
   };
 
   async _handle (payload: SendFlashMsgPayload) {
-    let peer: Peer;
-
-    if (payload.group_id) {
-      peer = { chatType: ChatType.KCHATTYPEGROUP, peerUid: payload.group_id.toString() };
-    } else if (payload.user_id) {
-      const uid = await this.core.apis.UserApi.getUidByUinV2(payload.user_id.toString());
-      if (!uid) throw new Error('User not found');
-
-      // 可能需要更严格的判断
-      const isBuddy = await this.core.apis.FriendApi.isBuddy(uid);
-      peer = {
-        chatType: isBuddy ? ChatType.KCHATTYPEC2C : ChatType.KCHATTYPETEMPC2CFROMGROUP,
-        peerUid: uid,
-      };
-    } else {
-      throw new Error('user_id or group_id is required');
+    const delivery = this.core.apis.MsgApi.delivery;
+    const ticket = delivery.enter();
+    const peer = await delivery.prepare(ticket, () => exclusiveTarget(this.core, payload));
+    checkDirectDelivery(this.core, ticket, peer);
+    const result = await this.core.apis.FlashApi.sendFlashMessage(payload.fileset_id, peer)
+      .catch(() => { throw new NTEventError('timeout', '闪传结果未确认，按超时处理'); });
+    const statuses = result?.rsp?.sendStatus;
+    const status = statuses?.[0];
+    if (result?.errCode !== 0 || statuses?.length !== 1 || status?.result !== 0 ||
+        status.target?.destUid !== peer.peerUid || status.target?.destType !== peer.chatType) {
+      throw new NTEventError('conflict', '无法确认闪传目标和结果，按超时处理');
     }
-
-    return await this.core.apis.FlashApi.sendFlashMessage(payload.fileset_id, peer);
+    return result;
   }
 }

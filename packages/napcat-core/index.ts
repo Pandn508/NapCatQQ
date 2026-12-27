@@ -264,6 +264,7 @@ export class NapCatCore {
       const tips = `[KickedOffLine] [${Info.tipsTitle}] ${Info.tipsDesc}`;
       this.context.logger.logError(tips);
       this.selfInfo.online = false;
+      this.apis.MsgApi.delivery.invalidate();
       this.event.emit('KickedOffLine', tips);
     };
     msgListener.onRecvMsg = (msgs) => {
@@ -290,6 +291,7 @@ export class NapCatCore {
         this.selfInfo.online = false;
         this.context.logger.log('账号状态变更为离线');
         if (wasOnline) {
+          this.apis.MsgApi.delivery.invalidate();
           this.event.emit('SelfOffline', '[SelfOffline] 账号状态变更为离线（未收到 KickedOffLine 通知）');
         }
       } else {

@@ -8,6 +8,38 @@ export enum ContextMode {
   Group = 2,
 }
 
+export function targetId (value: unknown): string {
+  if ((typeof value !== 'string' && typeof value !== 'number') ||
+      !/^[1-9]\d*$/.test(String(value)) || !Number.isSafeInteger(Number(value))) {
+    throw new Error('无效的用户或群号，已取消发送');
+  }
+  return String(value);
+}
+
+export async function resolveUserUid (core: NapCatCore, userId: unknown): Promise<string> {
+  const uid = await core.apis.UserApi.getUidByUinV2(targetId(userId));
+  if (typeof uid !== 'string' || !uid || uid === '0' || /\s/.test(uid)) {
+    throw new Error('无法获取用户信息，已取消私聊发送');
+  }
+  return uid;
+}
+
+// These SDK calls bypass NTQQMsgApi.sendMsg. Check immediately before submitting them.
+export function checkDirectDelivery (core: NapCatCore, ticket: import('@/napcat-core/helper/delivery-health').DeliveryTicket, peer: Peer) {
+  if (core.selfInfo?.online === false) throw new Error('账号离线，已取消发送');
+  core.apis.MsgApi.delivery.checkDirect(ticket, peer);
+}
+
+// Endpoints without temporary-chat source semantics require exactly one destination.
+export async function exclusiveTarget (core: NapCatCore, payload: OB11PostContext, mode = ContextMode.Normal): Promise<Peer> {
+  if ((payload.user_id != null) === (payload.group_id != null)) {
+    throw new Error('只能指定一个发送目标');
+  }
+  if (mode === ContextMode.Private && payload.user_id == null) throw new Error('请指定 user_id');
+  if (mode === ContextMode.Group && payload.group_id == null) throw new Error('请指定 group_id');
+  return createContext(core, payload, mode);
+}
+
 export async function createContext (core: NapCatCore, payload: OB11PostContext | undefined, contextMode: ContextMode = ContextMode.Normal): Promise<Peer> {
   if (!payload) {
     throw new Error('请传递请求内容');
@@ -26,44 +58,27 @@ export async function createContext (core: NapCatCore, payload: OB11PostContext 
   if (contextMode === ContextMode.Normal && payload.user_id != null && payload.group_id != null) {
     throw new Error('同时指定用户和群时必须明确消息类型');
   }
-  if ((contextMode === ContextMode.Group || contextMode === ContextMode.Normal) && payload.group_id) {
+  const group = payload.group_id == null ? undefined : targetId(payload.group_id);
+  if ((contextMode === ContextMode.Group || contextMode === ContextMode.Normal) && group) {
     return {
       chatType: ChatType.KCHATTYPEGROUP,
-      peerUid: payload.group_id.toString(),
+      peerUid: group,
     };
   }
   if ((contextMode === ContextMode.Private || contextMode === ContextMode.Normal) && payload.user_id) {
-    const Uid = await core.apis.UserApi.getUidByUinV2(payload.user_id.toString());
-    // For temporary private chats group_id is a source, never a fallback recipient.
-    if (!Uid || Uid === '0' || !Uid.trim()) throw new Error('无法获取用户信息，已取消私聊发送');
-    const isBuddy = await core.apis.FriendApi.isBuddy(Uid);
-    if (!isBuddy) {
-      if (payload.group_id) {
-        return {
-          chatType: ChatType.KCHATTYPETEMPC2CFROMGROUP,
-          peerUid: Uid,
-          guildId: payload.group_id.toString(),
-        };
-      }
-      const ret = await core.apis.MsgApi.getTempChatInfo(ChatType.KCHATTYPETEMPC2CFROMGROUP, Uid);
-      if (ret.tmpChatInfo?.groupCode) {
-        return {
-          chatType: ChatType.KCHATTYPETEMPC2CFROMGROUP,
-          peerUid: Uid,
-          guildId: '',
-        };
-      }
-      return {
-        chatType: ChatType.KCHATTYPEC2C,
-        peerUid: Uid,
-        guildId: '',
-      };
+    const peerUid = await resolveUserUid(core, payload.user_id);
+    if (await core.apis.FriendApi.isBuddy(peerUid)) {
+      return { chatType: ChatType.KCHATTYPEC2C, peerUid, guildId: '' };
     }
-    return {
-      chatType: ChatType.KCHATTYPEC2C,
-      peerUid: Uid,
-      guildId: '',
-    };
+    // A temporary chat's group is its source, never a fallback recipient.
+    const chatType = ChatType.KCHATTYPETEMPC2CFROMGROUP;
+    if (group) return { chatType, peerUid, guildId: group };
+    const { result, tmpChatInfo: info } = await core.apis.MsgApi.getTempChatInfo(chatType, peerUid);
+    if (result !== 0 || !info || (info.peerUid && info.peerUid !== peerUid) ||
+        (info.chatType != null && info.chatType !== chatType)) {
+      throw new Error('无法确认临时会话，已取消私聊发送');
+    }
+    return { chatType, peerUid, guildId: targetId(info.groupCode) };
   }
   if (contextMode === ContextMode.Private && payload.group_id) {
     throw new Error('当前私聊发送,请指定 user_id 而不是 group_id');

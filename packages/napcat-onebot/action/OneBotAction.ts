@@ -37,6 +37,14 @@ export class OB11Response {
     return this.createResponse(data, 'ok', 0, '', echo, useStream);
   }
 
+  static actionError (error: unknown, code: number, echo?: unknown, stream = false) {
+    const message = error instanceof Error && error.message ? error.message : '操作结果不确定，请勿重发';
+    const response = OB11Response.error(message, code, echo, stream);
+    const kind = error && typeof error === 'object' && 'delivery' in error ? error.delivery : undefined;
+    if (kind === 'uncertain' || kind === 'paused' || kind === 'not_sent' || kind === 'failed') response.delivery = kind;
+    return response;
+  }
+
   static error (err: string, retcode: number, echo: unknown = null, useStream: boolean = false): OB11Return<null | StreamPacketBasic> {
     return this.createResponse(useStream ? { type: StreamStatus.Error, data_type: 'error' } : null, 'failed', retcode, err, echo, useStream);
   }
@@ -97,7 +105,7 @@ export abstract class OneBotAction<PayloadType, ReturnDataType> {
       return OB11Response.ok(resData, echo, this.useStream);
     } catch (e: unknown) {
       this.core.context.logger.logError('发生错误', e);
-      return OB11Response.error((e as Error).message.toString() || (e as Error)?.stack?.toString() || '未知错误，可能操作超时', 200, echo, this.useStream);
+      return OB11Response.actionError(e, 200, echo, this.useStream);
     }
   }
 
@@ -111,7 +119,7 @@ export abstract class OneBotAction<PayloadType, ReturnDataType> {
       return OB11Response.ok(resData, echo, this.useStream);
     } catch (e: unknown) {
       this.core.context.logger.logError('发生错误', e);
-      return OB11Response.error(((e as Error).message.toString() || (e as Error).stack?.toString()) ?? 'Error', 1200, echo, this.useStream);
+      return OB11Response.actionError(e, 1200, echo, this.useStream);
     }
   }
 
