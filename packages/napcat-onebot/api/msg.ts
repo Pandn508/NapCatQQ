@@ -1,4 +1,6 @@
 import type { DeliveryTicket } from '@/napcat-core/helper/delivery-health';
+import { NTEventError } from '@/napcat-core/helper/event';
+import { existsSync } from 'node:fs';
 import { FileNapCatOneBotUUID } from 'napcat-common/src/file-uuid';
 import { MessageUnique } from 'napcat-common/src/message-unique';
 import {
@@ -1335,16 +1337,26 @@ export class OneBotMsgApi {
         }
       }, 0);
 
-      timeout = calculateTimeout(timeoutConfig, totalSize, timeoutConfig.uploadSpeedKBps);
+      const automatic = calculateTimeout(timeoutConfig, totalSize, timeoutConfig.uploadSpeedKBps);
+      // The core measures from request admission. Keep the configured receipt
+      // time after conversion without extending the ticket's absolute deadline.
+      timeout = ticket
+        ? Math.min(ticket.deadline - ticket.started, capTimeout(timeoutConfig, automatic + Math.max(0, Date.now() - ticket.started)))
+        : automatic;
     }
     try {
       const returnMsg = await this.core.apis.MsgApi.sendMsg(peer, sendElements, timeout, ticket);
-      if (!returnMsg) throw new Error('发送结果未知，按超时处理');
-      returnMsg.id = MessageUnique.createUniqueMsgId({
-        chatType: peer.chatType,
-        guildId: '',
-        peerUid: peer.peerUid,
-      }, returnMsg.msgId);
+      if (!returnMsg?.msgId || returnMsg.msgId === '0') throw new NTEventError('timeout', '发送结果未知，按超时处理');
+      try {
+        returnMsg.id = MessageUnique.createUniqueMsgId({
+          chatType: peer.chatType,
+          guildId: '',
+          peerUid: peer.peerUid,
+        }, returnMsg.msgId);
+      } catch {
+        throw new NTEventError('conflict', '消息已提交，编号映射失败，请勿重发');
+      }
+      if (!returnMsg.id) throw new NTEventError('conflict', '消息已提交，未获得有效编号，请勿重发');
       return returnMsg;
     } finally {
       cleanTaskQueue.addFiles(deleteAfterSentFiles, timeout);
@@ -1366,6 +1378,30 @@ export class OneBotMsgApi {
   async prepareSendElements (ticket: DeliveryTicket, messages: OB11MessageData[], peer: Peer) {
     return this.core.apis.MsgApi.delivery.prepare(ticket, () => this.createSendElements(messages, peer),
       result => cleanTaskQueue.addFiles(result.deleteAfterSentFiles, 0));
+  }
+
+  async sendUploadFile (ticket: DeliveryTicket, peer: Peer, payload: {
+    file: string, name: string, upload_file: boolean, timeout?: number,
+  }, folder?: string) {
+    const delivery = this.core.apis.MsgApi.delivery;
+    const context: SendMessageContext = { peer, deleteAfterSentFiles: [] };
+    const cleanup = () => cleanTaskQueue.addFiles(context.deleteAfterSentFiles, 0);
+    const element = await delivery.prepare(ticket, async () => {
+      try {
+        const file = existsSync(payload.file) ? `file://${payload.file}` : payload.file;
+        const download = await uriToLocalFile(this.core.NapCatTempPath, file);
+        if (!download.success) throw new Error(download.errMsg);
+        if (!download.isLocal) context.deleteAfterSentFiles.push(download.path);
+        delivery.check(ticket, peer);
+        return await this.obContext.apis.FileApi.createValidSendFileElement(
+          context, download.path, payload.name, folder, payload.upload_file, download.isLocal
+        );
+      } catch (error) {
+        cleanup();
+        throw error;
+      }
+    }, cleanup);
+    return this.sendMsgWithOb11UniqueId(peer, [element], context.deleteAfterSentFiles, payload.timeout, ticket);
   }
 
   private async handleOb11FileLikeMessage (

@@ -4,7 +4,7 @@ import { NTQQMsgApi } from '../napcat-core/apis/msg';
 import { DeliveryHealth } from '../napcat-core/helper/delivery-health';
 import { NTEventError, NTEventWrapper } from '../napcat-core/helper/event';
 import { ChatType, SendStatusType, type Peer } from '../napcat-core/types/msg';
-import { ContextMode, createContext } from '../napcat-onebot/helper/message-target';
+import { ContextMode, createContext, privateUploadTarget } from '../napcat-onebot/helper/message-target';
 
 const source = '80001';
 const user = '90002';
@@ -73,6 +73,33 @@ describe('send receipts', () => {
     assert.equal(pending(), 0);
   });
 
+  it('cancels the disconnected caller at the final native boundary only', async () => {
+    let open = true;
+    let submitted = 0;
+    const { api } = testApi(notify => {
+      submitted++;
+      notify(SendStatusType.KSEND_STATUS_SUCCESS);
+      return { result: 0 };
+    });
+    const old = api.delivery.withConnection(() => open, () => api.sendMsg(group, []));
+    open = false;
+    const fresh = api.delivery.withConnection(() => true, () => api.sendMsg(group, []));
+    await assert.rejects(old, /取消/);
+    assert.equal((await fresh).msgId, '42');
+    assert.equal(submitted, 1);
+  });
+
+  it('keeps a matching receipt if the connection closed after native submission', async () => {
+    let open = true;
+    const { api } = testApi(notify => {
+      open = false;
+      notify(SendStatusType.KSEND_STATUS_SUCCESS);
+      return { result: 0 };
+    });
+    await api.delivery.withConnection(() => open, () => api.sendMsg(group, []));
+    assert.equal(api.delivery.snapshot().last_result, 'confirmed');
+  });
+
   it('times out a stuck recovery lookup and never sends when it resolves late', async () => {
     let calls = 0;
     const { api, pending } = testApi(() => {
@@ -88,7 +115,9 @@ describe('send receipts', () => {
     await check;
     release('4');
     await vi.advanceTimersByTimeAsync(100);
-    assert.equal(api.delivery.snapshot().paused_targets, 0);
+    assert.equal(api.delivery.snapshot().paused_targets, 1);
+    assert.equal(api.delivery.snapshot().awaiting_probe_targets, 1);
+    assert.equal(api.delivery.snapshot().state, 'degraded');
     assert.equal(api.delivery.good, true);
     assert.equal(calls, 3);
     assert.equal(pending(), 0);
@@ -198,6 +227,7 @@ describe('delivery pause', () => {
       await assert.rejects(health.track(async () => 0, warn), /暂停/);
       await vi.advanceTimersByTimeAsync(1);
       assert.equal(health.snapshot().state, 'awaiting_probe');
+      assert.equal(health.good, false);
       const probe = health.track(delayed, warn);
       await assert.rejects(health.track(async () => 0, warn), /暂停/);
       complete();
@@ -218,6 +248,17 @@ describe('private destination safety', () => {
     } } as never;
   }
   const both = { user_id: user, group_id: source };
+
+  it('requires the original source group for an upload to a non-friend', async () => {
+    const stranger = targetCore('u_example', false);
+    await assert.rejects(privateUploadTarget(stranger, both), /source_group_id/);
+    await assert.rejects(privateUploadTarget(stranger, { user_id: user }), /缺少/);
+    const upload = { user_id: user, source_group_id: Number(source) };
+    await assert.rejects(privateUploadTarget(targetCore('u_example', true), upload), /变化/);
+    assert.deepEqual(await privateUploadTarget(stranger, upload), {
+      chatType: ChatType.KCHATTYPETEMPC2CFROMGROUP, peerUid: 'u_example', guildId: source,
+    });
+  });
 
   it('never uses the source group as a fallback for an unresolved user', async () => {
     for (const invalid of ['', '0', ' ']) {
@@ -250,6 +291,49 @@ describe('scoped delivery', () => {
   const quiet = () => {};
   const fail = async () => { throw new NTEventError('rejected', 'denied'); };
   const timeout = async () => { throw new NTEventError('timeout', 'timeout'); };
+
+  it('reports every gate even between cooldown and the next confirmed ordinary send', async () => {
+    const health = new DeliveryHealth();
+    const key = group.chatType + ':' + group.peerUid;
+    for (let i = 0; i < 3; i++) await assert.rejects(health.track(fail, quiet, key));
+    await vi.advanceTimersByTimeAsync(60_000);
+    assert.equal(health.snapshot().state, 'degraded');
+    assert.equal(health.snapshot().paused_targets, 1);
+    assert.equal(health.snapshot().awaiting_probe_targets, 1);
+    assert.throws(() => health.checkDirect(health.enter(), group), /普通消息/);
+    await health.track(async () => 1, quiet, 'other');
+    assert.equal(health.snapshot().state, 'degraded');
+    await health.track(async () => {
+      assert.equal(health.snapshot().probing_targets, 1);
+      return 1;
+    }, quiet, key);
+    assert.equal(health.snapshot().state, 'healthy');
+    health.checkDirect(health.enter(), group);
+  });
+
+  it('does not bind later listener callbacks to an old request or let issued tickets switch sockets', async () => {
+    const health = new DeliveryHealth();
+    let open = true;
+    let callback!: Promise<ReturnType<DeliveryHealth['enter']>>;
+    const old = await health.withConnection(() => open, async () => {
+      callback = new Promise(resolve => setTimeout(() => resolve(health.enter()), 2));
+      return health.enter();
+    });
+    open = false;
+    await vi.advanceTimersByTimeAsync(3);
+    assert.throws(() => health.check(old));
+    health.check(await callback);
+  });
+
+  it('does not overlap two temporary group preparations for the same user', async () => {
+    const health = new DeliveryHealth();
+    let complete!: () => void;
+    const first = health.track(() => new Promise<void>(resolve => { complete = resolve; }), quiet, 'temp', health.enter(), true);
+    await assert.rejects(health.track(async () => 1, quiet, 'temp', health.enter(), true), /并发/);
+    complete();
+    await first;
+    await health.track(async () => 1, quiet, 'temp', health.enter(), true);
+  });
 
   it('isolates one chat and blocks old lookups even after a successful fresh probe', async () => {
     const health = new DeliveryHealth();
@@ -305,6 +389,37 @@ describe('scoped delivery', () => {
 });
 
 describe('merged forward correlation', () => {
+  it('supports void and zero returns only when the SDK echoes a matching final card', async () => {
+    vi.useFakeTimers();
+    try {
+      let id = 0;
+      let listener!: { onMsgInfoListUpdate: (batch: unknown[]) => void };
+      const service = {
+        addKernelMsgListener (value: typeof listener) { listener = value; },
+        generateMsgUniqueId: () => String(++id),
+        multiForwardMsgWithComment: () => id === 2 ? 0 : undefined,
+      };
+      const session = { getMsgService: () => service, getMSFService: () => ({ getServerTime: () => '0' }) };
+      const api = new NTQQMsgApi({ session, logger: { logWarn () {} } } as never, {
+        eventWrapper: new NTEventWrapper(session as never), selfInfo: { online: true, uid: 'u_self' },
+      } as never);
+      for (const token of ['1', '2']) {
+        const sent = api.multiForwardMsg(group, group, ['1']);
+        await vi.advanceTimersByTimeAsync(1);
+        listener.onMsgInfoListUpdate([{
+          ...group, senderUid: 'u_self', guildId: token, msgId: '88' + token, sendStatus: SendStatusType.KSEND_STATUS_SUCCESS,
+          elements: [{ arkElement: { bytesData: '{"app":"com.tencent.multimsg"}' } }],
+        }]);
+        assert.equal((await sent).msgId, '88' + token);
+      }
+      const missing = assert.rejects(api.multiForwardMsg(group, group, ['1']), /Timeout/);
+      await vi.advanceTimersByTimeAsync(5_001);
+      await missing;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('never applies a different request’s receipt or ignores a native rejection', async () => {
     vi.useFakeTimers();
     try {

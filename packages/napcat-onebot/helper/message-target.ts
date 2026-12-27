@@ -40,6 +40,22 @@ export async function exclusiveTarget (core: NapCatCore, payload: OB11PostContex
   return createContext(core, payload, mode);
 }
 
+// File uploads may outlive the active temp conversation. The most recently
+// opened group is not evidence of the conversation that initiated this upload.
+export async function privateUploadTarget (core: NapCatCore, payload: OB11PostContext & { source_group_id?: string | number }): Promise<Peer> {
+  if (payload.group_id != null || (payload.message_type != null && payload.message_type !== 'private')) {
+    throw new Error('私聊文件只能指定用户，临时会话请使用 source_group_id');
+  }
+  const source = payload.source_group_id == null ? undefined : targetId(payload.source_group_id);
+  const peerUid = await resolveUserUid(core, payload.user_id);
+  if (await core.apis.FriendApi.isBuddy(peerUid)) {
+    if (source) throw new Error('临时会话已变化，已取消文件发送');
+    return { chatType: ChatType.KCHATTYPEC2C, peerUid, guildId: '' };
+  }
+  if (!source) throw new Error('临时会话缺少文件来源群，已取消发送');
+  return { chatType: ChatType.KCHATTYPETEMPC2CFROMGROUP, peerUid, guildId: source };
+}
+
 export async function createContext (core: NapCatCore, payload: OB11PostContext | undefined, contextMode: ContextMode = ContextMode.Normal): Promise<Peer> {
   if (!payload) {
     throw new Error('请传递请求内容');

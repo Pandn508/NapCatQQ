@@ -274,6 +274,8 @@ export class NTQQMsgApi {
   async sendMsg (peer: Peer, msgElements: SendMessageElement[], timeout = 10000, ticket = this.delivery.enter(timeout)): Promise<RawMessage> {
     this.verifySession();
     const key = peer.chatType + ':' + peer.peerUid;
+    // Native temp-chat setup selects a group for this user. Never overlap
+    // setup and submission for two source groups of the same user.
     return this.delivery.track(async (isCurrent, probe) => {
       const deadline = Math.min(ticket.deadline, ticket.started + timeout, Date.now() + (probe ? 10_000 : timeout));
       const source = peer.guildId;
@@ -281,6 +283,7 @@ export class NTQQMsgApi {
         if (!source) throw new DeliveryBlocked('无法确认临时会话来源，已取消发送');
         const member = await this.prepareBefore(deadline, () => this.core.apis.GroupApi.getGroupMember(source, peer.peerUid));
         if (!member) throw new DeliveryBlocked('无法核对来源群成员，已取消发送');
+        if (!isCurrent()) throw new DeliveryBlocked('临时会话请求已失效，已取消发送');
         const prepared = await this.prepareBefore(deadline, () => this.PrepareTempChat(peer.peerUid, source, member.nick));
         if (prepared && typeof prepared === 'object' && 'result' in prepared && prepared.result !== 0) {
           throw new DeliveryBlocked('临时会话准备失败，已取消发送');
@@ -339,7 +342,7 @@ export class NTQQMsgApi {
       }
       if (!confirmed) throw new NTEventError('timeout', '发送结果未确认，按超时处理');
       return confirmed;
-    }, message => this.context.logger.logWarn(message), key, ticket);
+    }, message => this.context.logger.logWarn(message), key, ticket, peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP);
   }
 
   async generateMsgUniqueId (chatType: number) {
@@ -365,7 +368,9 @@ export class NTQQMsgApi {
         'NodeIKernelMsgService/multiForwardMsgWithComment',
         'NodeIKernelMsgListener/onMsgInfoListUpdate',
         [msgInfos, srcPeer, { ...destPeer, guildId: token }, [], new Map()],
-        ret => !!ret && typeof ret === 'object' && 'result' in ret && ret.result === 0,
+        // Some builds return void or a numeric code. Always require the
+        // matching multimsg event below, even if the call had no return value.
+        ret => ret === undefined || ret === 0 || (!!ret && typeof ret === 'object' && 'result' in ret && ret.result === 0),
         records => {
           for (const record of records) {
             // Some native versions do not echo a per-request token. Never attribute a
@@ -383,7 +388,10 @@ export class NTQQMsgApi {
           }
           return !!confirmed;
         }, 1, deadline - Date.now(), true
-      );
+      ).catch((error: unknown) => {
+        if (error instanceof NTEventError) throw error;
+        throw new NTEventError('conflict', '未能核对转发结果，按超时处理，请勿重发');
+      });
       if (!confirmed) throw new NTEventError('timeout', '转发未确认，按超时处理');
       return confirmed;
     }, message => this.context.logger.logWarn(message), key, ticket);

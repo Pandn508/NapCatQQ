@@ -2,9 +2,6 @@ import { OneBotAction } from '@/napcat-onebot/action/OneBotAction';
 import { ActionName } from '@/napcat-onebot/action/router';
 import { ElementType } from 'napcat-core/types';
 import { ContextMode, exclusiveTarget } from '@/napcat-onebot/helper/message-target';
-import fs from 'fs';
-import { uriToLocalFile } from 'napcat-common/src/file';
-import { SendMessageContext } from '@/napcat-onebot/api';
 import { Static, Type } from '@sinclair/typebox';
 import { GoCQHTTPActionsExamples } from '../example/GoCQHTTPActionsExamples';
 
@@ -15,6 +12,7 @@ export const GoCQHTTPUploadGroupFilePayloadSchema = Type.Object({
   folder: Type.Optional(Type.String({ description: '父目录 ID' })),
   folder_id: Type.Optional(Type.String({ description: '父目录 ID (兼容性字段)' })), // 临时扩展
   upload_file: Type.Boolean({ default: true, description: '是否执行上传' }),
+  timeout: Type.Optional(Type.Number({ minimum: 1, description: '文件准备和发送总超时（毫秒）' })),
 });
 
 export type GoCQHTTPUploadGroupFilePayload = Static<typeof GoCQHTTPUploadGroupFilePayloadSchema>;
@@ -36,27 +34,12 @@ export default class GoCQHTTPUploadGroupFile extends OneBotAction<GoCQHTTPUpload
   override returnExample = GoCQHTTPActionsExamples.UploadGroupFile.response;
 
   async _handle (payload: GoCQHTTPUploadGroupFilePayload): Promise<GoCQHTTPUploadGroupFileResponse> {
+    if ('source_group_id' in payload) throw new Error('群文件不接受临时会话来源');
     const delivery = this.core.apis.MsgApi.delivery;
-    const ticket = delivery.enter();
+    const ticket = delivery.enter(payload.timeout ?? 115_000);
     const peer = await delivery.prepare(ticket, () => exclusiveTarget(this.core, payload, ContextMode.Group));
     delivery.check(ticket, peer);
-    let file = payload.file;
-    if (fs.existsSync(file)) {
-      file = `file://${file}`;
-    }
-    const downloadResult = await uriToLocalFile(this.core.NapCatTempPath, file);
-    if (!downloadResult.success) {
-      throw new Error(downloadResult.errMsg);
-    }
-    const msgContext: SendMessageContext = {
-      peer,
-      deleteAfterSentFiles: [],
-    };
-    const sendFileEle = await this.obContext.apis.FileApi.createValidSendFileElement(msgContext, downloadResult.path, payload.name, payload.folder ?? payload.folder_id, payload.upload_file, downloadResult.isLocal);
-    if (!downloadResult.isLocal) {
-      msgContext.deleteAfterSentFiles.push(downloadResult.path);
-    }
-    const returnMsg = await this.obContext.apis.MsgApi.sendMsgWithOb11UniqueId(peer, [sendFileEle], msgContext.deleteAfterSentFiles, undefined, ticket);
+    const returnMsg = await this.obContext.apis.MsgApi.sendUploadFile(ticket, peer, payload, payload.folder ?? payload.folder_id);
 
     const fileElement = returnMsg.elements.find(ele => ele.elementType === ElementType.FILE);
     return {

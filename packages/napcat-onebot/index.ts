@@ -79,7 +79,7 @@ export class NapCatOneBot11Adapter {
   networkManager: OB11NetworkManager;
   actions: ActionMap;
   private readonly bootTime = Math.floor(Date.now() / 1000);
-  private readonly received = new Map<string, number>();
+  private readonly received = new Map<string, { expires: number, done: boolean, pending?: Promise<void> }>();
   recallEventCache = new Map<string, NodeJS.Timeout>();
   private readonly reportedRecallEventCache = new Map<string, true>();
   private readonly processingRecallEvents = new Map<string, Promise<void>>();
@@ -558,28 +558,56 @@ export class NapCatOneBot11Adapter {
   }
 
   private async emitMsg (message: RawMessage) {
-    // The same message can arrive on both normal and online-file listeners.
-    if (message.msgId && message.msgId !== '0') {
-      const key = JSON.stringify([this.core.selfInfo.uin, message.chatType, message.peerUid || message.peerUin,
-        message.senderUid || message.senderUin, message.msgId]);
-      const now = Date.now();
-      if ((this.received.get(key) ?? 0) > now) return;
+    // Normal and online-file listeners may race. A new copy may retry a
+    // failed parse, but never replay notices or a possibly dispatched message.
+    const key = message.msgId && message.msgId !== '0' ? JSON.stringify([
+      this.core.selfInfo.uin, message.chatType, message.peerUid || message.peerUin,
+      message.senderUid || message.senderUin, message.msgId,
+    ]) : '';
+    const now = Date.now();
+    let claim = this.received.get(key);
+    if (claim && !claim.pending && claim.expires <= now) {
       this.received.delete(key);
-      this.received.set(key, now + 600_000);
-      if (this.received.size > 8192) this.received.delete(this.received.keys().next().value!);
+      claim = undefined;
+    }
+    const first = !claim;
+    if (claim) {
+      if (claim.pending) await claim.pending;
+      if (claim.done || claim.pending || this.received.get(key) !== claim) return;
+    } else {
+      if (key && this.received.size >= 8192) {
+        for (const [id, entry] of this.received) {
+          if (!entry.pending) {
+            this.received.delete(id);
+            break;
+          }
+        }
+        if (this.received.size >= 8192) {
+          this.context.logger.logError('消息处理并发已达上限，本次未接收');
+          return;
+        }
+      }
+      claim = { expires: now + 600_000, done: false };
+      if (key) this.received.set(key, claim);
     }
     this.context.logger.logDebug('收到新消息 RawMessage', message);
+    const entry = claim;
+    entry.pending = this.handleMsg(message).then(done => {
+      entry.done = done;
+      if (done) entry.expires = Date.now() + 600_000;
+    }).finally(() => { delete entry.pending; });
     await Promise.allSettled([
-      this.handleMsg(message),
-      message.chatType === ChatType.KCHATTYPEGROUP ? this.handleGroupEvent(message) : this.handlePrivateMsgEvent(message),
+      entry.pending,
+      first && (message.chatType === ChatType.KCHATTYPEGROUP ? this.handleGroupEvent(message) : this.handlePrivateMsgEvent(message)),
     ]);
   }
 
-  private async handleMsg (message: RawMessage) {
+  private async handleMsg (message: RawMessage): Promise<boolean> {
     // 过滤无效消息
     if (message.msgType === NTMsgType.KMSGTYPENULL) {
-      return;
+      return false;
     }
+    let dispatched = false;
     try {
       const ob11Msg = await this.apis.MsgApi.parseMessageV2(message, this.configLoader.configData.parseMultMsg);
       if (ob11Msg) {
@@ -611,14 +639,21 @@ export class NapCatOneBot11Adapter {
           }
         }
         if (msgMap.size > 0) {
-          this.networkManager.emitEventByNames(msgMap);
+          dispatched = true;
+          // A slow HTTP consumer must not stall the rest of the QQ batch.
+          void Promise.resolve(this.networkManager.emitEventByNames(msgMap)).catch(error => {
+            this.context.logger.logError('OneBot 事件分发失败，可能已有接收方，未重复上报', error);
+          });
         } else if (this.networkManager.hasActiveAdapters()) {
+          // Intentional filtering (for example reportSelfMessage=false).
+          dispatched = true;
           this.context.logger.logDebug('没有可用的网络适配器发送消息，消息内容:', message);
         }
       }
     } catch (e) {
       this.context.logger.logError('constructMessage error: ', e);
     }
+    return dispatched;
   }
 
   private isSelfMessage (ob11Msg: {

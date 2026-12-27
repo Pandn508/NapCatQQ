@@ -192,12 +192,14 @@ export class OB11WebSocketServerAdapter extends IOB11NetworkAdapter<WebsocketSer
       await this.checkStateAndReply<unknown>(OB11Response.error('不支持的API ' + receiveData.action, 1404, echo), wsClient);
       return;
     }
-    const retdata = await action.websocketHandle(receiveData.params, echo ?? '', this.name, this.config, {
+    const isOpen = () => wsClient.readyState === WebSocket.OPEN;
+    if (!isOpen()) return;
+    const retdata = await this.core.apis.MsgApi.delivery.withConnection(isOpen, () => action.websocketHandle(receiveData.params, echo ?? '', this.name, this.config, {
       send: async (data: object) => {
         await this.checkStateAndReply<unknown>({ ...OB11Response.ok(data, echo ?? '', true) }, wsClient);
       },
-    });
-    await this.checkStateAndReply<unknown>({ ...retdata }, wsClient);
+    }));
+    if (isOpen()) await this.checkStateAndReply<unknown>({ ...retdata }, wsClient);
   }
 
   async reload (newConfig: WebsocketServerConfig) {

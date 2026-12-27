@@ -1,7 +1,9 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { NTEventError } from './event';
 
 type Outcome = 'unverified' | 'confirmed' | 'failed' | 'rejected' | 'timeout' | 'no_sequence' | 'conflict' | 'error';
-export type DeliveryTicket = Readonly<{ order: number, started: number, deadline: number, generation: number }>;
+type Origin = Readonly<{ started: number, generation: number, isOpen?: () => boolean }>;
+export type DeliveryTicket = Origin & Readonly<{ order: number, deadline: number }>;
 
 export class DeliveryBlocked extends Error {
   readonly delivery = 'paused';
@@ -39,6 +41,9 @@ class Gate {
 
 // A ticket belongs to the original OneBot request, including target lookup and media conversion.
 export class DeliveryHealth {
+  // Keep this out of OneBot params. Nested and concurrent actions on different
+  // sockets cannot override each other's origin or cancel an unrelated client.
+  private readonly request = new AsyncLocalStorage<{ origin?: Origin }>();
   private readonly account = new Gate();
   private readonly peers = new Map<string, Gate>();
   private readonly faults = new Set<string>();
@@ -46,10 +51,21 @@ export class DeliveryHealth {
   private generation = 0;
   private last: Outcome = 'unverified';
 
+  async withConnection<T> (isOpen: () => boolean, job: () => Promise<T>): Promise<T> {
+    const scope: { origin?: Origin } = { origin: { started: Date.now(), generation: this.generation, isOpen } };
+    try {
+      return await this.request.run(scope, job);
+    } finally {
+      // Listener resources created by a native call can outlive the request.
+      // Only tickets already issued keep the original connection check.
+      delete scope.origin;
+    }
+  }
+
   enter (timeout = 25_000): DeliveryTicket {
-    const started = Date.now();
+    const origin = this.request.getStore()?.origin ?? { started: Date.now(), generation: this.generation };
     const budget = Number.isFinite(timeout) && timeout > 0 ? Math.min(timeout, 1_800_000) : 25_000;
-    const ticket = { started, deadline: started + budget, generation: this.generation, order: ++this.order };
+    const ticket = { ...origin, deadline: origin.started + budget, order: ++this.order };
     this.check(ticket);
     return ticket;
   }
@@ -57,7 +73,7 @@ export class DeliveryHealth {
   check (ticket: DeliveryTicket, peer?: { chatType: number, peerUid: string }) {
     if (peer) this.peers.get(peer.chatType + ':' + peer.peerUid)?.check(ticket.order, ticket.started);
     this.account.check(ticket.order, ticket.started);
-    if (this.generation !== ticket.generation || Date.now() >= ticket.deadline) {
+    if (this.generation !== ticket.generation || Date.now() >= ticket.deadline || ticket.isOpen?.() === false) {
       throw new DeliveryBlocked('发送准备超时或请求已失效，已取消发送');
     }
   }
@@ -97,24 +113,37 @@ export class DeliveryHealth {
 
   snapshot () {
     const g = this.account;
+    const now = Date.now();
     const state = g.probing ? 'probing'
-      : g.blockedUntil ? (Date.now() < g.blockedUntil ? 'paused' : 'awaiting_probe')
+      : g.blockedUntil ? (now < g.blockedUntil ? 'paused' : 'awaiting_probe')
         : g.failures ? 'degraded'
           : this.last === 'unverified' ? 'unverified' : 'healthy';
     let pausedTargets = 0;
-    for (const peer of this.peers.values()) if (peer.blockedUntil > Date.now() || peer.probing) pausedTargets++;
+    let awaitingProbeTargets = 0;
+    let probingTargets = 0;
+    let recentFailures = false;
+    for (const peer of this.peers.values()) {
+      if (peer.failures && now - peer.touched < pauseMs) recentFailures = true;
+      if (!peer.blockedUntil) continue;
+      // Uncorrelated actions remain blocked until a real, fresh send succeeds.
+      pausedTargets++;
+      if (peer.probing) probingTargets++;
+      else if (now >= peer.blockedUntil) awaitingProbeTargets++;
+    }
     return {
-      state: state === 'healthy' && pausedTargets ? 'degraded' : state,
+      state: state === 'healthy' && (pausedTargets || recentFailures) ? 'degraded' : state,
       last_result: this.last,
       consecutive_failures: g.failures,
       paused_targets: pausedTargets,
-      retry_after_ms: Math.max(0, g.blockedUntil - Date.now()),
+      awaiting_probe_targets: awaitingProbeTargets,
+      probing_targets: probingTargets,
+      retry_after_ms: Math.max(0, g.blockedUntil - now),
     };
   }
 
   // A single destination's permissions must never prevent a different chat from sending.
   get good () {
-    return !this.account.probing && this.account.blockedUntil <= Date.now();
+    return !this.account.probing && !this.account.blockedUntil;
   }
 
   private gate (key: string): Gate {
@@ -139,13 +168,14 @@ export class DeliveryHealth {
     send: (isCurrent: () => boolean, probe: boolean) => Promise<T>,
     warn: (message: string) => void,
     key = '',
-    ticket = this.enter()
+    ticket = this.enter(),
+    exclusive = false
   ): Promise<T> {
     this.check(ticket);
     const account = this.account;
     const peer = this.gate(key);
     peer.check(ticket.order, ticket.started);
-    if (account.active >= 12 || peer.active >= 4) throw new DeliveryBlocked('并发发送过多，已拒绝本次提交');
+    if (account.active >= 12 || peer.active >= (exclusive ? 1 : 4)) throw new DeliveryBlocked('并发发送过多，已拒绝本次提交');
     const globalProbe = !!account.blockedUntil;
     const localProbe = !!peer.blockedUntil;
     const current = () => this.generation === ticket.generation && ticket.order > peer.cutoff;
@@ -154,7 +184,9 @@ export class DeliveryHealth {
     account.active++;
     peer.active++;
     try {
-      const result = await send(current, globalProbe || localProbe);
+      // After native submission keep observing the receipt even if the socket
+      // closes. A disconnect must never turn an uncertain send into a refusal.
+      const result = await send(() => current() && ticket.isOpen?.() !== false && Date.now() < ticket.deadline, globalProbe || localProbe);
       if (current()) {
         this.last = 'confirmed';
         peer.success();

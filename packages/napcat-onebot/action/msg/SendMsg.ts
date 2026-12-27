@@ -1,4 +1,5 @@
 import type { DeliveryTicket } from '@/napcat-core/helper/delivery-health';
+import { NTEventError } from '@/napcat-core/helper/event';
 import {
   OB11MessageData,
   OB11MessageDataType,
@@ -89,7 +90,14 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
 
   async base_handle (payload: SendMsgPayload, contextMode: ContextMode = ContextMode.Normal): Promise<ReturnDataType> {
     const delivery = this.core.apis.MsgApi.delivery;
-    const ticket = delivery.enter(payload.timeout);
+    const messages = normalize(
+      payload.message,
+      typeof payload.auto_escape === 'string' ? payload.auto_escape === 'true' : !!payload.auto_escape
+    );
+    // Legacy callers do not send a budget. Preserve size-based media waits
+    // while keeping an absolute limit across conversion and native delivery.
+    const media = messages.some(item => ['image', 'file', 'video', 'record'].includes(item.type));
+    const ticket = delivery.enter(payload.timeout ?? (media ? 115_000 : undefined));
     const peer = await delivery.prepare(ticket, () => createContext(this.core, {
       message_type: payload.message_type,
       user_id: payload.user_id,
@@ -97,32 +105,26 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
     }, contextMode));
     delivery.check(ticket, peer);
 
-    const messages = normalize(
-      payload.message,
-      typeof payload.auto_escape === 'string' ? payload.auto_escape === 'true' : !!payload.auto_escape
-    );
-
     const nodeMessages = messages.filter(isNode);
     if (nodeMessages.length > 0) {
       const packetMode = this.core.apis.PacketApi.packetStatus;
       const returnMsgAndResId = packetMode
         ? await this.handleForwardedNodesPacket(peer, nodeMessages, ticket, payload.source, payload.news, payload.summary, payload.prompt)
         : await this.handleForwardedNodes(peer, nodeMessages, ticket);
-      if (!returnMsgAndResId) {
-        throw Error('发送合并转发消息失败：returnMsgAndResId 为空！');
+      if (!returnMsgAndResId?.message?.msgId || returnMsgAndResId.message.msgId === '0') {
+        throw new NTEventError('timeout', '未能确认转发消息编号，请勿重发');
       }
-      if (returnMsgAndResId.message) {
+      try {
         const msgShortId = MessageUnique.createUniqueMsgId({
           guildId: '',
           peerUid: peer.peerUid,
           chatType: peer.chatType,
-        }, (returnMsgAndResId.message).msgId);
-
-        // 对gocq的forward_id进行兼容
-        const resId = returnMsgAndResId.res_id!;
-        return { message_id: msgShortId!, res_id: resId, forward_id: resId };
-      } else {
-        throw Error(`发送转发消息（res_id：${returnMsgAndResId.res_id} 失败`);
+        }, returnMsgAndResId.message.msgId);
+        if (!msgShortId) throw new Error('无效编号');
+        const resId = returnMsgAndResId.res_id;
+        return { message_id: msgShortId, res_id: resId, forward_id: resId };
+      } catch {
+        throw new NTEventError('conflict', '转发已提交，编号映射失败，请勿重发');
       }
     } else {
       // if (getSpecialMsgNum(payload, OB11MessageDataType.music)) {

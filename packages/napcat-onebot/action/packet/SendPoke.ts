@@ -10,6 +10,7 @@ export const SendPokePayloadSchema = Type.Object({
   group_id: Type.Optional(Type.String({ description: '群号' })),
   user_id: Type.String({ description: '用户QQ' }),
   target_id: Type.Optional(Type.String({ description: '目标QQ' })),
+  timeout: Type.Optional(Type.Number({ minimum: 1, description: '提交前准备超时（毫秒）' })),
 });
 
 export type SendPokePayload = Static<typeof SendPokePayloadSchema>;
@@ -24,7 +25,7 @@ export class SendPokeBase extends PacketSendAvailableDepends<SendPokePayload, vo
 
   async _handle (payload: SendPokePayload) {
     const delivery = this.core.apis.MsgApi.delivery;
-    const ticket = delivery.enter();
+    const ticket = delivery.enter(payload.timeout ?? 8_000);
     const group = payload.group_id == null ? undefined : targetId(payload.group_id);
     if (this.actionName === ActionName.FriendPoke && group) throw new Error('私聊戳一戳不接受群号');
     if (this.actionName === ActionName.GroupPoke && !group) throw new Error('群戳一戳缺少群号');
