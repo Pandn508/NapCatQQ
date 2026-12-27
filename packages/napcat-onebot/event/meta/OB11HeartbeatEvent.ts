@@ -14,9 +14,10 @@ export class OB11HeartbeatEvent extends OB11BaseMetaEvent {
   public constructor (core: NapCatCore, interval: number, isOnline: boolean, isGood: boolean) {
     super(core);
     this.interval = interval;
+    const online = isOnline && !!core.selfInfo.online;
     this.status = {
-      online: isOnline,
-      good: isGood,
+      online,
+      good: online && isGood && core.apis.MsgApi.delivery.good,
     };
   }
 }

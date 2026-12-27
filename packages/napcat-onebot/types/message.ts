@@ -366,6 +366,7 @@ export const OB11PostSendMsgSchema = Type.Object({
 
 // 发送者信息 Schema（注意：OB11Sender 类型已在 data.ts 中定义，这里只提供 Schema）
 export const OB11SenderSchema = Type.Object({
+  group_id: Type.Optional(Type.Number({ description: '临时私聊来源群号' })),
   user_id: Type.Union([Type.Number(), Type.String()], { description: '发送者QQ号' }),
   nickname: Type.String({ description: '发送者昵称' }),
   card: Type.Optional(Type.String({ description: '群名片' })),

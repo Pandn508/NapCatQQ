@@ -25,10 +25,12 @@ export default class GetStatus extends OneBotAction<void, GetStatusReturnType> {
   };
 
   async _handle (): Promise<GetStatusReturnType> {
+    const online = !!this.core.selfInfo.online;
+    const delivery = this.core.apis.MsgApi.delivery;
     return {
-      online: !!this.core.selfInfo.online,
-      good: true,
-      stat: {},
+      online,
+      good: online && delivery.good,
+      stat: { delivery: delivery.snapshot() },
     };
   }
 }

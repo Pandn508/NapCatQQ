@@ -72,6 +72,7 @@ export interface OB11Group {
 }
 
 export interface OB11Sender {
+  group_id?: number; // 临时私聊来源群号
   user_id: number; // 用户ID
   nickname: string; // 昵称
   sex?: OB11UserSex; // 性别

@@ -136,5 +136,6 @@ describe('group member lookup', () => {
 
     expect(getGroupMember).toHaveBeenCalledWith('603036233', 'u_temp');
     expect(resMsg).toMatchObject({ sub_type: 'group', group_id: 603036233, sender: { nickname: 'temp sender' } });
+    expect(resMsg.sender['group_id']).toBe(resMsg['group_id']);
   });
 });

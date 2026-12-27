@@ -1,8 +1,11 @@
 import { ChatType, GetFileListParam, Peer, RawMessage, SendMessageElement, SendStatusType } from '@/napcat-core/types';
 import { GroupFileInfoUpdateItem, InstanceContext, NapCatCore, NodeIKernelMsgService } from '@/napcat-core/index';
 import { GeneralCallResult } from '@/napcat-core/services/common';
+import { DeliveryHealth } from '../helper/delivery-health';
+import { NTEventError } from '../helper/event';
 
 export class NTQQMsgApi {
+  readonly delivery = new DeliveryHealth();
   context: InstanceContext;
   core: NapCatCore;
 
@@ -241,38 +244,52 @@ export class NTQQMsgApi {
     return this.context.session.getMsgService().getTempChatInfo(chatType, peerUid);
   }
 
-  async sendMsg (peer: Peer, msgElements: SendMessageElement[], timeout = 10000) {
-    // 唉？！我有个想法
-    if (peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP && peer.guildId && peer.guildId !== '') {
-      const member = await this.core.apis.GroupApi.getGroupMember(peer.guildId, peer.peerUid);
-      if (member) {
-        await this.PrepareTempChat(peer.peerUid, peer.guildId, member.nick);
+  async sendMsg (peer: Peer, msgElements: SendMessageElement[], timeout = 10000): Promise<RawMessage> {
+    return this.delivery.track(async () => {
+      if (peer.chatType === ChatType.KCHATTYPETEMPC2CFROMGROUP && peer.guildId) {
+        const member = await this.core.apis.GroupApi.getGroupMember(peer.guildId, peer.peerUid);
+        if (member) await this.PrepareTempChat(peer.peerUid, peer.guildId, member.nick);
       }
-    }
-    const msgId = await this.generateMsgUniqueId(peer.chatType);
-    peer.guildId = msgId;
-    const [, msgList] = await this.core.eventWrapper.callNormalEventV2(
-      'NodeIKernelMsgService/sendMsg',
-      'NodeIKernelMsgListener/onMsgInfoListUpdate',
-      [
-        '0',
-        peer,
-        msgElements,
-        new Map(),
-      ],
-      (ret) => ret.result === 0,
-      msgRecords => {
-        for (const msgRecord of msgRecords) {
-          if (msgRecord.guildId === msgId && msgRecord.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS) {
-            return true;
-          }
+      const msgId = await this.generateMsgUniqueId(peer.chatType);
+      if (!msgId || msgId === '0') throw new Error('无法生成有效消息编号');
+      const target = { ...peer, guildId: msgId };
+      let noSequence = false;
+      let confirmed: RawMessage | undefined;
+      try {
+        await this.core.eventWrapper.callNormalEventV2(
+          'NodeIKernelMsgService/sendMsg',
+          'NodeIKernelMsgListener/onMsgInfoListUpdate',
+          ['0', target, msgElements, new Map()],
+          ret => ret.result === 0,
+          records => {
+            let failed = false;
+            for (const record of records) {
+              if (record.guildId !== msgId) continue;
+              if (record.sendStatus === SendStatusType.KSEND_STATUS_FAILED) failed = true;
+              if (record.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS_NOSEQ) noSequence = true;
+              if (record.sendStatus === SendStatusType.KSEND_STATUS_SUCCESS && record.msgId && record.msgId !== '0') {
+                confirmed = record;
+              }
+            }
+            if (failed) throw new NTEventError('failed', 'QQ 返回消息发送失败');
+            return !!confirmed;
+          },
+          1,
+          timeout,
+          true // require both a successful call and its matching final status
+        );
+      } catch (error) {
+        if (confirmed) {
+          throw new NTEventError('conflict', '发送结果冲突，按超时处理，请勿重复发送');
         }
-        return false;
-      },
-      1,
-      timeout
-    );
-    return msgList.find(msgRecord => msgRecord.guildId === msgId);
+        if (noSequence && error instanceof NTEventError && error.kind === 'timeout') {
+          throw new NTEventError('no_sequence', '发送确认超时，未取得序列号，请勿重复发送');
+        }
+        throw error;
+      }
+      if (!confirmed) throw new NTEventError('timeout', '发送结果未确认，按超时处理');
+      return confirmed;
+    }, message => this.context.logger.logWarn(message));
   }
 
   async generateMsgUniqueId (chatType: number) {

@@ -3,10 +3,14 @@ import { randomUUID } from 'crypto';
 import { ListenerNamingMapping, ServiceNamingMapping } from '@/napcat-core/index';
 
 interface InternalMapKey {
-  timeout: number;
-  createtime: number;
-  func: (...arg: any[]) => any;
-  checker: ((...args: any[]) => boolean) | undefined;
+  dispatch: (...args: any[]) => void;
+  fail: (reason: unknown) => void;
+}
+
+export class NTEventError extends Error {
+  constructor (readonly kind: 'timeout' | 'rejected' | 'conflict' | 'failed' | 'no_sequence', message: string) {
+    super(message);
+  }
 }
 
 type EnsureFunc<T> = T extends (...args: any) => any ? T : never;
@@ -93,19 +97,114 @@ export class NTEventWrapper {
     return existListener as T;
   }
 
-  // 统一回调清理事件
-  async dispatcherListener (ListenerMainName: string, ListenerSubName: string, ...args: any[]) {
-    this.EventTask.get(ListenerMainName)
-      ?.get(ListenerSubName)
-      ?.forEach((task, uuid) => {
-        if (task.createtime + task.timeout < Date.now()) {
-          this.EventTask.get(ListenerMainName)?.get(ListenerSubName)?.delete(uuid);
+  async dispatcherListener (main: string, sub: string, ...args: any[]) {
+    const tasks = this.EventTask.get(main)?.get(sub);
+    if (!tasks) return;
+    // A failing predicate must not abort dispatch to other in-flight requests.
+    for (const task of [...tasks.values()]) {
+      try {
+        task.dispatch(...args);
+      } catch (error) {
+        task.fail(error);
+      }
+    }
+  }
+
+  private waitForEvent<Reply, Args extends any[]> (
+    name: string,
+    check: (...args: Args) => boolean,
+    count: number,
+    timeout: number,
+    service?: {
+      name: string;
+      run: () => unknown;
+      check: (value: Reply) => boolean;
+      requireReturn: boolean;
+    }
+  ): Promise<[Reply, ...Args]> {
+    const [main = '', sub = ''] = name.split('/');
+    const id = randomUUID();
+    return new Promise<[Reply, ...Args]>((resolve, reject) => {
+      const methods = this.EventTask.get(main) ?? new Map<string, Map<string, InternalMapKey>>();
+      const tasks = methods.get(sub) ?? new Map<string, InternalMapKey>();
+      this.EventTask.set(main, methods);
+      methods.set(sub, tasks);
+
+      let settled = false;
+      let accepted = !service?.requireReturn;
+      let reply = {} as Reply;
+      let last: Args | undefined;
+      let matches = 0;
+      const label = service ? service.name + ' / ' + name : name;
+      const cleanup = () => {
+        settled = true;
+        clearTimeout(timer);
+        tasks.delete(id);
+        if (!tasks.size) methods.delete(sub);
+        if (!methods.size) this.EventTask.delete(main);
+      };
+      const fail = (error: unknown) => {
+        if (settled) return;
+        cleanup();
+        reject(error);
+      };
+      const finish = () => {
+        if (settled || !accepted || !last) return;
+        cleanup();
+        resolve([reply, ...last]);
+      };
+      const deadline = Date.now() + timeout;
+      const expire = () => {
+        // Legacy multi-event queries accept a partial batch on timeout.
+        if (last && !service?.requireReturn) finish();
+        else fail(new NTEventError('timeout', 'Timeout: NTEvent ' + label));
+      };
+      const timer = setTimeout(expire, timeout);
+
+      tasks.set(id, {
+        fail,
+        dispatch: (...values: any[]) => {
+          const args = values as Args;
+          if (settled) return;
+          if (Date.now() > deadline) return expire();
+          if (!check(...args)) return;
+          last = args;
+          if (++matches >= count) finish();
+        },
+      });
+      const serviceFailed = (error: unknown) => {
+        if (service?.requireReturn && last) {
+          // A success callback and a rejected call disagree. Do not invite a retry.
+          fail(new NTEventError('conflict', 'Conflicting NTEvent results (treat as timeout): ' + label));
+        } else {
+          fail(error);
+        }
+      };
+      const onReturn = (value: unknown) => {
+        if (settled) return;
+        if (Date.now() > deadline) return expire();
+        reply = value as Reply;
+        if (service && !service.check(reply)) {
+          serviceFailed(new NTEventError('rejected', 'EventChecker Failed: NTEvent ' + label));
           return;
         }
-        if (task?.checker?.(...args)) {
-          task.func(...args);
+        accepted = true;
+        if (matches >= count) finish();
+      };
+      try {
+        this.createListenerFunction(main);
+        if (!service || settled) return;
+        const result = service.run();
+        // Synchronous checks can set lookup keys used by the next listener.
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          Promise.resolve(result).then(onReturn).catch(serviceFailed);
+        } else {
+          onReturn(result);
         }
-      });
+      } catch (error) {
+        serviceFailed(error);
+      }
+    });
   }
 
   async callNoListenerEvent<
@@ -129,45 +228,10 @@ export class NTEventWrapper {
     waitTimes = 1,
     timeout = 5000
   ) {
-    return new Promise<Parameters<ListenerType>>((resolve, reject) => {
-      const ListenerNameList = listenerAndMethod.split('/');
-      const ListenerMainName = ListenerNameList[0] ?? '';
-      const ListenerSubName = ListenerNameList[1] ?? '';
-      const id = randomUUID();
-      let complete = 0;
-      let retData: Parameters<ListenerType> | undefined;
-
-      function sendDataCallback () {
-        if (complete === 0) {
-          reject(new Error(' ListenerName:' + listenerAndMethod + ' timeout'));
-        } else {
-          resolve(retData!);
-        }
-      }
-
-      const timeoutRef = setTimeout(sendDataCallback, timeout);
-      const eventCallback = {
-        timeout,
-        createtime: Date.now(),
-        checker,
-        func: (...args: Parameters<ListenerType>) => {
-          complete++;
-          retData = args;
-          if (complete >= waitTimes) {
-            clearTimeout(timeoutRef);
-            sendDataCallback();
-          }
-        },
-      };
-      if (!this.EventTask.get(ListenerMainName)) {
-        this.EventTask.set(ListenerMainName, new Map());
-      }
-      if (!this.EventTask.get(ListenerMainName)?.get(ListenerSubName)) {
-        this.EventTask.get(ListenerMainName)?.set(ListenerSubName, new Map());
-      }
-      this.EventTask.get(ListenerMainName)?.get(ListenerSubName)?.set(id, eventCallback);
-      this.createListenerFunction(ListenerMainName);
-    });
+    const [, ...data] = await this.waitForEvent<undefined, Parameters<ListenerType>>(
+      listenerAndMethod, checker, waitTimes, timeout
+    );
+    return data as Parameters<ListenerType>;
   }
 
   async callNormalEventV2<
@@ -184,88 +248,15 @@ export class NTEventWrapper {
     checkerEvent: (ret: Awaited<ReturnType<EventType>>) => boolean = () => true,
     checkerListener: (...args: Parameters<ListenerType>) => boolean = () => true,
     callbackTimesToWait = 1,
-    timeout = 5000
+    timeout = 5000,
+    requireServiceReturn = false
   ) {
-    const id = randomUUID();
-    let complete = 0;
-    let retData: Parameters<ListenerType> | undefined;
-    let retEvent: any = {};
-
-    function sendDataCallback (resolve: any, reject: any) {
-      if (complete === 0) {
-        reject(
-          new Error(
-            'Timeout: NTEvent serviceAndMethod:' +
-            serviceAndMethod +
-            ' ListenerName:' +
-            listenerAndMethod +
-            ' EventRet:\n' +
-            JSON.stringify(retEvent, null, 4) +
-            '\n'
-          )
-        );
-      } else {
-        resolve([retEvent as Awaited<ReturnType<EventType>>, ...retData!]);
-      }
-    }
-
-    const ListenerNameList = listenerAndMethod.split('/');
-    const ListenerMainName = ListenerNameList[0] ?? '';
-    const ListenerSubName = ListenerNameList[1] ?? '';
-
-    return new Promise<[EventRet: Awaited<ReturnType<EventType>>, ...Parameters<ListenerType>]>(
-      (resolve, reject) => {
-        const timeoutRef = setTimeout(() => sendDataCallback(resolve, reject), timeout);
-
-        const eventCallback = {
-          timeout,
-          createtime: Date.now(),
-          checker: checkerListener,
-          func: (...args: any[]) => {
-            complete++;
-            retData = args as Parameters<ListenerType>;
-            if (complete >= callbackTimesToWait) {
-              clearTimeout(timeoutRef);
-              sendDataCallback(resolve, reject);
-            }
-          },
-        };
-        if (!this.EventTask.get(ListenerMainName)) {
-          this.EventTask.set(ListenerMainName, new Map());
-        }
-        if (!this.EventTask.get(ListenerMainName)?.get(ListenerSubName)) {
-          this.EventTask.get(ListenerMainName)?.set(ListenerSubName, new Map());
-        }
-        this.EventTask.get(ListenerMainName)?.get(ListenerSubName)?.set(id, eventCallback);
-        this.createListenerFunction(ListenerMainName);
-
-        const eventResult = this.createEventFunction(serviceAndMethod)!(...(args));
-
-        const eventRetHandle = (eventData: any) => {
-          retEvent = eventData;
-          if (!checkerEvent(retEvent) && timeoutRef.hasRef()) {
-            clearTimeout(timeoutRef);
-            reject(
-              new Error(
-                'EventChecker Failed: NTEvent serviceAndMethod:' +
-                serviceAndMethod +
-                ' ListenerName:' +
-                listenerAndMethod +
-                ' EventRet:\n' +
-                JSON.stringify(retEvent, null, 4) +
-                '\n'
-              )
-            );
-          }
-        };
-        if (eventResult instanceof Promise) {
-          eventResult.then((eventResult: any) => {
-            eventRetHandle(eventResult);
-          })
-            .catch(reject);
-        } else {
-          eventRetHandle(eventResult);
-        }
+    return this.waitForEvent<Awaited<ReturnType<EventType>>, Parameters<ListenerType>>(
+      listenerAndMethod, checkerListener, callbackTimesToWait, timeout, {
+        name: serviceAndMethod,
+        run: () => this.createEventFunction(serviceAndMethod)!(...args),
+        check: checkerEvent,
+        requireReturn: requireServiceReturn,
       }
     );
   }

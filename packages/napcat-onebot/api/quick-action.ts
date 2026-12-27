@@ -45,6 +45,7 @@ export class OneBotQuickActionApi {
 
   async handleMsg (msg: OB11Message, quickAction: QuickAction) {
     const reply = quickAction.reply;
+    if (msg.message_type !== 'private' && msg.message_type !== 'group') throw new Error('缺少有效的消息类型');
     const peerContextMode = msg.message_type === 'private' ? ContextMode.Private : ContextMode.Group;
     const peer: Peer = await createContext(this.core, {
       group_id: msg.group_id?.toString(),

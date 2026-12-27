@@ -13,6 +13,9 @@ class SendGroupMsg extends SendMsgBase {
   override returnExample = GroupActionsExamples.SendGroupMsg.response;
 
   protected override async check (payload: SendMsgPayload): Promise<BaseCheckResult> {
+    if (payload.message_type !== undefined && payload.message_type !== 'group') {
+      return { valid: false, message: '发送接口与消息类型不一致' };
+    }
     delete payload.user_id;
     payload.message_type = 'group';
     return super.check(payload);

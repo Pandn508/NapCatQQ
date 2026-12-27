@@ -17,6 +17,9 @@ class SendPrivateMsg extends SendMsgBase {
   };
 
   protected override async check (payload: SendMsgPayload): Promise<BaseCheckResult> {
+    if (payload.message_type !== undefined && payload.message_type !== 'private') {
+      return { valid: false, message: '发送接口与消息类型不一致' };
+    }
     payload.message_type = 'private';
     return super.check(payload);
   }

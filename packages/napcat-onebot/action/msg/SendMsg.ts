@@ -3,12 +3,11 @@ import {
   OB11MessageDataType,
   OB11MessageMixType,
   OB11MessageNode,
-  OB11PostContext,
 } from '@/napcat-onebot/types';
 import { ActionName, BaseCheckResult } from '@/napcat-onebot/action/router';
 import { decodeCQCode } from '@/napcat-onebot/helper/cqcode';
 import { MessageUnique } from 'napcat-common/src/message-unique';
-import { ChatType, ElementType, NapCatCore, Peer, RawMessage, SendArkElement, SendMessageElement } from 'napcat-core';
+import { ChatType, ElementType, Peer, RawMessage, SendArkElement, SendMessageElement } from 'napcat-core';
 import { OneBotAction } from '@/napcat-onebot/action/OneBotAction';
 import { ForwardMsgBuilder } from '@/napcat-core/helper/forward-msg-builder';
 import { stringifyWithBigInt } from 'napcat-common/src/helper';
@@ -18,6 +17,10 @@ import { Static, Type } from '@sinclair/typebox';
 import { MsgActionsExamples } from '@/napcat-onebot/action/msg/examples';
 import { OB11MessageMixTypeSchema } from '@/napcat-onebot/types/message';
 import { UploadForwardMsgParams } from '@/napcat-core/packet/transformer/message/UploadForwardMsgV2';
+
+import { ContextMode, createContext } from '@/napcat-onebot/helper/message-target';
+
+export { ContextMode, createContext };
 
 export const SendMsgPayloadSchema = Type.Object({
   message_type: Type.Optional(Type.Union([Type.Literal('private'), Type.Literal('group')], { description: '消息类型 (private/group)' })),
@@ -43,12 +46,6 @@ export const SendMsgReturnSchema = Type.Object({
 
 export type ReturnDataType = Static<typeof SendMsgReturnSchema>;
 
-export enum ContextMode {
-  Normal = 0,
-  Private = 1,
-  Group = 2,
-}
-
 // Normalizes a mixed type (CQCode/a single segment/segment array) into a segment array.
 export function normalize (message: OB11MessageMixType, autoEscape = false): OB11MessageData[] {
   return typeof message === 'string'
@@ -58,66 +55,6 @@ export function normalize (message: OB11MessageMixType, autoEscape = false): OB1
         : decodeCQCode(message)
     )
     : Array.isArray(message) ? message : [message];
-}
-
-export async function createContext (core: NapCatCore, payload: OB11PostContext | undefined, contextMode: ContextMode = ContextMode.Normal): Promise<Peer> {
-  if (!payload) {
-    throw new Error('请传递请求内容');
-  }
-  if ((contextMode === ContextMode.Group || contextMode === ContextMode.Normal) && payload.group_id) {
-    return {
-      chatType: ChatType.KCHATTYPEGROUP,
-      peerUid: payload.group_id.toString(),
-    };
-  }
-  if ((contextMode === ContextMode.Private || contextMode === ContextMode.Normal) && payload.user_id) {
-    const Uid = await core.apis.UserApi.getUidByUinV2(payload.user_id.toString());
-    if (!Uid) {
-      if (payload.group_id) {
-        return {
-          chatType: ChatType.KCHATTYPEGROUP,
-          peerUid: payload.group_id.toString(),
-          guildId: '',
-        };
-      }
-      throw new Error('无法获取用户信息');
-    }
-    const isBuddy = await core.apis.FriendApi.isBuddy(Uid);
-    if (!isBuddy) {
-      if (payload.group_id) {
-        return {
-          chatType: ChatType.KCHATTYPETEMPC2CFROMGROUP,
-          peerUid: Uid,
-          guildId: payload.group_id.toString(),
-        };
-      }
-      const ret = await core.apis.MsgApi.getTempChatInfo(ChatType.KCHATTYPETEMPC2CFROMGROUP, Uid);
-      if (ret.tmpChatInfo?.groupCode) {
-        return {
-          chatType: ChatType.KCHATTYPETEMPC2CFROMGROUP,
-          peerUid: Uid,
-          guildId: '',
-        };
-      }
-      return {
-        chatType: ChatType.KCHATTYPEC2C,
-        peerUid: Uid,
-        guildId: '',
-      };
-    }
-    return {
-      chatType: ChatType.KCHATTYPEC2C,
-      peerUid: Uid,
-      guildId: '',
-    };
-  }
-  if (contextMode === ContextMode.Private && payload.group_id) {
-    throw new Error('当前私聊发送,请指定 user_id 而不是 group_id');
-  }
-  if (contextMode === ContextMode.Group && payload.user_id) {
-    throw new Error('当前群聊发送,请指定 group_id 而不是 user_id');
-  }
-  throw new Error('请指定正确的 group_id 或 user_id');
 }
 
 function getSpecialMsgNum (messages: OB11MessageData[], msgType: OB11MessageDataType): number {
@@ -150,8 +87,6 @@ export class SendMsgBase extends OneBotAction<SendMsgPayload, ReturnDataType> {
   }
 
   async base_handle (payload: SendMsgPayload, contextMode: ContextMode = ContextMode.Normal): Promise<ReturnDataType> {
-    if (payload.message_type === 'group') contextMode = ContextMode.Group;
-    if (payload.message_type === 'private') contextMode = ContextMode.Private;
     const peer = await createContext(this.core, {
       message_type: payload.message_type,
       user_id: payload.user_id?.toString(),

@@ -1187,21 +1187,16 @@ export class OneBotMsgApi {
 
   private async handleTempGroupMessage (resMsg: OB11Message, msg: RawMessage) {
     resMsg.sub_type = 'group';
+    resMsg.temp_source = 0;
     const ret = await this.core.apis.MsgApi.getTempChatInfo(ChatType.KCHATTYPETEMPC2CFROMGROUP, msg.senderUid);
-    if (ret.result === 0) {
-      // 临时会话的 peerUin 是对方 QQ 号，成员要去来源群里找；uid 一般不空，优先用 uid 查
-      const groupCode = ret.tmpChatInfo!.groupCode;
-      const member = groupCode
-        ? await this.core.apis.GroupApi.getGroupMember(groupCode, msg.senderUid || msg.senderUin)
-        : undefined;
-      resMsg.group_id = parseInt(groupCode);
-      resMsg.sender.nickname = member?.nick ?? member?.cardName ?? '临时会话';
-      resMsg.temp_source = 0;
-    } else {
-      resMsg.group_id = 284840486;
-      resMsg.temp_source = 0;
-      resMsg.sender.nickname = '临时会话';
-    }
+    const code = ret.result === 0 ? ret.tmpChatInfo?.groupCode : undefined;
+    const groupId = Number(code);
+    // Do not invent a source group when QQ cannot resolve the temporary session.
+    if (!code || !/^[1-9]\d*$/.test(String(code)) || !Number.isSafeInteger(groupId)) return;
+    resMsg.group_id = groupId;
+    resMsg.sender.group_id = groupId;
+    const member = await this.core.apis.GroupApi.getGroupMember(String(code), msg.senderUid || msg.senderUin);
+    resMsg.sender.nickname = member?.nick ?? member?.cardName ?? '临时会话';
   }
 
   private async parseMessageSegments (msg: RawMessage, parseMultMsg: boolean, disableGetUrl: boolean = false, quick_reply: boolean = false): Promise<OB11MessageData[]> {
