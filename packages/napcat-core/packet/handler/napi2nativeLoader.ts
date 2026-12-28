@@ -25,8 +25,9 @@ export class Napi2NativeLoader {
   protected readonly logger: LogWrapper;
   private _loaded: boolean = false;
 
-  constructor ({ logger }: { logger: LogWrapper; }) {
+  constructor ({ logger, disabled }: { logger: LogWrapper; disabled?: boolean; }) {
     this.logger = logger;
+    if (disabled) return;
     this.load();
   }
 

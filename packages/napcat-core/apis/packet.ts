@@ -30,6 +30,7 @@ export class NTQQPacketApi {
   }
 
   async initApi () {
+    if (process.platform === 'darwin') return;
     this.packetStatus = (await this.InitSendPacket(this.context.basicInfoWrapper.getFullQQVersion())
       .then((result) => {
         return result;

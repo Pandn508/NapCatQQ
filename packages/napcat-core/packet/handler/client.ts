@@ -34,8 +34,9 @@ export class NativePacketHandler {
   // 统一的监听器存储 - key: 'all' | 'type:0' | 'type:1' | 'cmd:xxx' | 'exact:type:cmd'
   private readonly listeners: Map<string, Set<ListenerEntry>> = new Map();
 
-  constructor ({ logger }: { logger: LogWrapper; }) {
+  constructor ({ logger, disabled }: { logger: LogWrapper; disabled?: boolean; }) {
     this.logger = logger;
+    if (disabled) return;
     try {
       const platform = process.platform + '.' + process.arch;
       if (!this.supportedPlatforms.includes(platform)) {

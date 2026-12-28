@@ -2,7 +2,6 @@ import { Router } from 'express';
 // import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
-import os from 'os';
 import {
   GetPluginListHandler,
   SetPluginStatusHandler,
@@ -25,12 +24,7 @@ import { WebUiDataRuntime } from '@/napcat-webui-backend/src/helper/Data';
 import { NapCatOneBot11Adapter } from '@/napcat-onebot/index';
 import { OB11PluginMangerAdapter } from '@/napcat-onebot/network/plugin-manger';
 
-// 配置 multer 用于文件上传
-const uploadDir = path.join(os.tmpdir(), 'napcat-plugin-uploads');
-if (!fs.existsSync(uploadDir)) {
-  fs.mkdirSync(uploadDir, { recursive: true });
-}
-
+// Uploads are disabled. Importing this router must not create a temporary directory.
 // const storage = multer.diskStorage({
 //   destination: (_req, _file, cb) => {
 //     cb(null, uploadDir);

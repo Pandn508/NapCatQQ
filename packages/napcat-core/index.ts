@@ -40,6 +40,8 @@ import { Napi2NativeLoader } from './packet/handler/napi2nativeLoader';
 import { container, ReceiverServiceRegistry } from './packet/handler/serviceRegister';
 import { appEvent } from './packet/handler/eventList';
 import { TypedEventEmitter } from './packet/handler/typeEvent';
+import { loadInMacHost } from './helper/mac-host';
+import { MacHostError, type MacResources } from './helper/mac-resources';
 import { hookGlobalDateNow } from './helper/server-time';
 export * from './wrapper';
 export * from './types/index';
@@ -82,7 +84,11 @@ function dlopenWrapper (wrapperPath: string): WrapperNodeApi {
   return nativemodule.exports;
 }
 
-export function loadQQWrapper (execPath: string | undefined, QQVersion: string): WrapperNodeApi {
+export function loadQQWrapper (execPath: string | undefined, QQVersion: string, resources?: MacResources): WrapperNodeApi {
+  if (os.platform() === 'darwin') {
+    if (!resources || resources.packageInfo.version !== QQVersion) throw new MacHostError('missing-snapshot');
+    return loadInMacHost(resources, dlopenWrapper);
+  }
   if (process.env['NAPCAT_WRAPPER_PATH']) {
     return dlopenWrapper(process.env['NAPCAT_WRAPPER_PATH']);
   }
@@ -90,9 +96,7 @@ export function loadQQWrapper (execPath: string | undefined, QQVersion: string):
     throw new Error('无法加载Wrapper，execPath未定义');
   }
   let appPath;
-  if (os.platform() === 'darwin') {
-    appPath = path.resolve(path.dirname(execPath), '../Resources/app');
-  } else if (os.platform() === 'linux') {
+  if (os.platform() === 'linux') {
     appPath = path.resolve(path.dirname(execPath), './resources/app');
   } else {
     appPath = path.resolve(path.dirname(execPath), `./versions/${QQVersion}/`);

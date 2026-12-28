@@ -1,3 +1,4 @@
+import { assertMacWorker } from '@/napcat-core/helper/mac-host';
 import { NapCatPathWrapper } from 'napcat-common/src/path';
 import { InitWebUi, WebUiConfig, webUiRuntimePort } from 'napcat-webui-backend/index';
 import { NapCatAdapterManager } from 'napcat-adapter';
@@ -28,6 +29,7 @@ export async function NCoreInitFramework (
   registerInitCallback: (callback: () => void) => void
 ) {
   // 在进入本层前是否登录未进行判断
+  if (process.platform === 'darwin') assertMacWorker();
   console.log('NapCat Framework App Loading...');
 
   process.on('uncaughtException', (err) => {
@@ -41,11 +43,11 @@ export async function NCoreInitFramework (
   const pathWrapper = new NapCatPathWrapper();
 
   const logger = new LogWrapper(pathWrapper.logsPath);
-  await applyPendingUpdates(pathWrapper, logger);
+  if (process.platform !== 'darwin') await applyPendingUpdates(pathWrapper, logger);
   const basicInfoWrapper = new QQBasicInfoWrapper({ logger });
-  const wrapper = loadQQWrapper(basicInfoWrapper.QQMainPath, basicInfoWrapper.getFullQQVersion());
-  const nativePacketHandler = new NativePacketHandler({ logger }); // 初始化 NativePacketHandler 用于后续使用
-  const napi2nativeLoader = new Napi2NativeLoader({ logger }); // 初始化 Napi2NativeLoader 用于后续使用
+  const wrapper = loadQQWrapper(basicInfoWrapper.QQMainPath, basicInfoWrapper.getFullQQVersion(), basicInfoWrapper.macResources);
+  const nativePacketHandler = new NativePacketHandler({ logger, disabled: process.platform === 'darwin' }); // 初始化 NativePacketHandler 用于后续使用
+  const napi2nativeLoader = new Napi2NativeLoader({ logger, disabled: process.platform === 'darwin' }); // 初始化 Napi2NativeLoader 用于后续使用
   const napcatConfig = loadNapcatConfig(pathWrapper.configPath);
   // console.log('[NapCat] [Napi2NativeLoader]', napi2nativeLoader.nativeExports.enableAllBypasses?.());
   if (process.env['NAPCAT_DISABLE_BYPASS'] !== '1') {

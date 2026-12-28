@@ -1,3 +1,4 @@
+import { assertMacWorker } from '@/napcat-core/helper/mac-host';
 import type { SelfInfo } from 'napcat-core/index';
 
 import { NodeIKernelLoginListener, NodeIKernelSessionListener } from 'napcat-core/listeners';
@@ -622,7 +623,8 @@ async function waitForNetworkConnection (loginService: NodeIKernelLoginService, 
   return network_ok;
 }
 
-export async function NCoreInitShell () {
+export async function NCoreInitShell (onNativeReady?: () => void) {
+  if (process.platform === 'darwin') assertMacWorker();
   console.log('NapCat Shell App Loading...');
   const pathWrapper = new NapCatPathWrapper();
   const logger = new LogWrapper(pathWrapper.logsPath);
@@ -630,12 +632,12 @@ export async function NCoreInitShell () {
     logger.setFileLogEnabled(false);
   }
   handleUncaughtExceptions(logger);
-  await applyPendingUpdates(pathWrapper, logger);
+  if (process.platform !== 'darwin') await applyPendingUpdates(pathWrapper, logger);
 
   // 提前初始化 Native 模块（在登录前加载）
   const basicInfoWrapper = new QQBasicInfoWrapper({ logger });
-  const nativePacketHandler = new NativePacketHandler({ logger });
-  const napi2nativeLoader = new Napi2NativeLoader({ logger });
+  const nativePacketHandler = new NativePacketHandler({ logger, disabled: process.platform === 'darwin' });
+  const napi2nativeLoader = new Napi2NativeLoader({ logger, disabled: process.platform === 'darwin' });
 
   // 初始化 FFmpeg 服务
   await FFmpegService.init(pathWrapper.binaryPath, logger);
@@ -643,7 +645,7 @@ export async function NCoreInitShell () {
   if (!(process.env['NAPCAT_DISABLE_PIPE'] === '1' || process.env['NAPCAT_WORKER_PROCESS'] === '1')) {
     await connectToNamedPipe(logger).catch(e => logger.logError('命名管道连接失败', e));
   }
-  const wrapper = loadQQWrapper(basicInfoWrapper.QQMainPath, basicInfoWrapper.getFullQQVersion());
+  const wrapper = loadQQWrapper(basicInfoWrapper.QQMainPath, basicInfoWrapper.getFullQQVersion(), basicInfoWrapper.macResources);
   // wrapper.node 加载后再初始化 hook，按 schema 读取配置
   const napcatConfig = loadNapcatConfig(pathWrapper.configPath);
   await nativePacketHandler.init(basicInfoWrapper.getFullQQVersion(), napcatConfig.o3HookMode === 1);
@@ -709,6 +711,7 @@ export async function NCoreInitShell () {
 
   await initializeEngine(engine, basicInfoWrapper, dataPathGlobal, systemPlatform, systemVersion);
   await initializeLoginService(loginService, basicInfoWrapper, dataPathGlobal, systemVersion, hostname);
+  onNativeReady?.();
   handleProxy(session, logger);
 
   let quickLoginUin: string | undefined;

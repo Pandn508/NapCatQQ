@@ -1,56 +1,57 @@
 import { NCoreInitShell } from './base';
 import { NapCatPathWrapper } from '@/napcat-common/src/path';
 import { LogWrapper } from '@/napcat-core/helper/log';
+import { MacHostError } from '@/napcat-core/helper/mac-resources';
+import { assertMacRuntime, assertMacWorker } from '@/napcat-core/helper/mac-host';
 import { connectToNamedPipe } from './pipe';
 import { WebUiDataRuntime } from '@/napcat-webui-backend/src/helper/Data';
 import { AuthHelper } from '@/napcat-webui-backend/src/helper/SignToken';
 import { webUiRuntimePort } from '@/napcat-webui-backend/index';
 import { createProcessManager, type IProcessManager, type IWorkerProcess } from './process-api';
+import { assertMacRole, MAC_HOST_EXIT, mayExitShell, workerExitAction } from './worker-lifecycle';
 import path from 'path';
 import fs from 'fs';
 import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const envPath = path.join(__dirname, 'config', '.env');
-if (fs.existsSync(envPath)) {
-  try {
-    const data = fs.readFileSync(envPath, 'utf8');
-    data.split(/\r?\n/).forEach(line => {
-      line = line.trim();
-      if (line && !line.startsWith('#')) {
-        const parts = line.split('=');
-        const key = parts[0]?.trim();
-        const value = parts.slice(1).join('=').trim();
-        if (key && value) {
-          process.env[key] = value;
+function loadEnvironment () {
+  const envPath = path.join(__dirname, 'config', '.env');
+  if (fs.existsSync(envPath)) {
+    try {
+      const data = fs.readFileSync(envPath, 'utf8');
+      data.split(/\r?\n/).forEach(line => {
+        line = line.trim();
+        if (line && !line.startsWith('#')) {
+          const parts = line.split('=');
+          const key = parts[0]?.trim();
+          const value = parts.slice(1).join('=').trim();
+          if (key && value) {
+            process.env[key] = value;
+          }
         }
-      }
-    });
-  } catch (e) {
-    console.log('[NapCat] Failed to load .env file:', e);
+      });
+    } catch {
+      console.log('[NapCat] Failed to load .env file');
+    }
   }
+  return {
+    isWorkerProcess: process.env['NAPCAT_WORKER_PROCESS'] === '1',
+    isMultiProcessDisabled: process.env['NAPCAT_DISABLE_MULTI_PROCESS'] === '1' || process.env['NAPCAT_DISABLE_MULTIPROCESSING'] === '1',
+    isPipeDisabled: process.env['NAPCAT_DISABLE_PIPE'] === '1',
+  } as const;
 }
-const pathWrapper = new NapCatPathWrapper();
 
-// 环境变量配置
-const ENV = {
-  isWorkerProcess: process.env['NAPCAT_WORKER_PROCESS'] === '1',
-  isMultiProcessDisabled: process.env['NAPCAT_DISABLE_MULTI_PROCESS'] === '1' || process.env['NAPCAT_DISABLE_MULTIPROCESSING'] === '1',
-  isPipeDisabled: process.env['NAPCAT_DISABLE_PIPE'] === '1',
-} as const;
+let ENV: ReturnType<typeof loadEnvironment>;
 
 // Worker 消息类型
 interface WorkerMessage {
-  type: 'restart' | 'restart-prepare' | 'shutdown' | 'login-success';
+  type: 'restart' | 'restart-prepare' | 'shutdown' | 'login-success' | 'native-ready';
   secretKey?: string;
   port?: number;
 }
 
-const logger = new LogWrapper(pathWrapper.logsPath);
-if (!ENV.isWorkerProcess && !ENV.isMultiProcessDisabled) {
-  logger.setFileLogEnabled(false);
-}
+let logger: LogWrapper;
 
 // 进程管理器和当前 Worker 进程引用
 let processManager: IProcessManager | null = null;
@@ -117,7 +118,8 @@ function forceKillProcess (pid: number): void {
  * 排除当前主进程和新 worker 进程
  */
 async function cleanupOrphanedProcesses (excludePids: number[]): Promise<void> {
-  if (!isElectron) return;
+  // macOS 应用的其他 Helper 不属于本次 Worker，不得按进程列表清理。
+  if (!isElectron || process.platform === 'darwin') return;
 
   try {
     // 使用 Electron 的 app.getAppMetrics() 获取所有相关进程
@@ -152,42 +154,51 @@ async function cleanupOrphanedProcesses (excludePids: number[]): Promise<void> {
  * 重启 Worker 进程
  */
 export async function restartWorker (secretKey?: string, port?: number): Promise<void> {
-  isRestarting = true;
-
+  if (isRestarting || isShuttingDown) return;
   if (!currentWorker) {
-    logger.logWarn('[NapCat] [Process] 没有运行中的Worker进程');
     await startWorker(false);
-    isRestarting = false;
     return;
   }
+  isRestarting = true;
+  try {
+    await stopWorker(currentWorker);
+  } finally {
+    isRestarting = false;
+  }
+  if (isShuttingDown) return;
+  await startWorker(false, secretKey, port);
+  if (isElectron && currentWorker?.pid) {
+    await cleanupOrphanedProcesses([process.pid, currentWorker.pid]);
+  }
+}
 
-  const workerPid = currentWorker.pid;
+async function stopWorker (worker: IWorkerProcess): Promise<void> {
+  const workerPid = worker.pid;
 
-  // 1. 通知旧进程准备重启（旧进程会自行退出）
-  currentWorker.postMessage({ type: 'restart-prepare' });
-
-  // 2. 等待进程退出（最多 5 秒，给更多时间让进程自行清理）
+  // Only address the old child. A late kill timer must not affect its replacement.
   await new Promise<void>((resolve) => {
+    let forceTimeout: ReturnType<typeof setTimeout> | undefined;
     const timeout = setTimeout(() => {
       logger.logWarn('[NapCat] [Process] Worker进程未在 5 秒内退出，尝试发送强制关闭信号');
-      currentWorker?.postMessage({ type: 'shutdown' });
-
       // 再等待 2 秒
-      setTimeout(() => {
+      forceTimeout = setTimeout(() => {
         logger.logWarn('[NapCat] [Process] Worker进程仍未退出，尝试 kill');
-        currentWorker?.kill();
+        worker.kill();
         resolve();
       }, 2000);
+      worker.postMessage({ type: 'shutdown' });
     }, 5000);
 
-    currentWorker?.once('exit', () => {
+    worker.once('exit', () => {
       clearTimeout(timeout);
+      clearTimeout(forceTimeout);
       resolve();
     });
+    worker.postMessage({ type: 'restart-prepare' });
   });
 
-  // 3. 二次确认进程是否真的被终止（兜底检查）
-  if (workerPid && isProcessAlive(workerPid)) {
+  // macOS 等待该 Worker 的 exit 事件，不按可能已复用的 PID 终止其他进程。
+  if (process.platform !== 'darwin' && workerPid && isProcessAlive(workerPid)) {
     logger.logWarn(`[NapCat] [Process] 进程 ${workerPid} 仍在运行，尝试强制杀掉`);
     forceKillProcess(workerPid);
     await new Promise(resolve => setTimeout(resolve, 1000));
@@ -196,19 +207,11 @@ export async function restartWorker (secretKey?: string, port?: number): Promise
     }
   }
 
-  // 4. 等待后启动新进程
   await new Promise(resolve => setTimeout(resolve, 3000));
 
-  // 5. 启动新进程（重启模式不传递快速登录参数，传递密钥和端口）
-  await startWorker(false, secretKey, port);
-
-  // 6. Electron 模式下清理可能残留的子进程
-  if (isElectron && currentWorker?.pid) {
-    const excludePids = [process.pid, currentWorker.pid];
-    await cleanupOrphanedProcesses(excludePids);
+  if (process.platform === 'darwin' && currentWorker === worker) {
+    throw new Error('旧 Worker 尚未退出，停止重启以避免重复运行');
   }
-
-  isRestarting = false;
 }
 
 /**
@@ -218,6 +221,7 @@ export async function restartWorker (secretKey?: string, port?: number): Promise
  * @param preferredPort 优先使用的 WebUI 端口
  */
 async function startWorker (passQuickLogin: boolean = true, secretKey?: string, preferredPort?: number): Promise<void> {
+  if (isShuttingDown) return;
   if (!processManager) {
     throw new Error('进程管理器未初始化');
   }
@@ -250,6 +254,7 @@ async function startWorker (passQuickLogin: boolean = true, secretKey?: string, 
   });
 
   currentWorker = child;
+  let nativeReady = false;
 
   // 监听标准输出（直接转发）
   if (child.stdout) {
@@ -267,10 +272,13 @@ async function startWorker (passQuickLogin: boolean = true, secretKey?: string, 
 
   // 监听子进程消息
   child.on('message', (msg: unknown) => {
+    if (child !== currentWorker || isShuttingDown || isRestarting) return;
     // 处理重启请求
     if (typeof msg === 'object' && msg !== null && 'type' in msg) {
       const message = msg as WorkerMessage;
-      if (message.type === 'restart') {
+      if (message.type === 'native-ready') {
+        nativeReady = true;
+      } else if (message.type === 'restart') {
         restartWorker(message.secretKey, message.port).catch(e => {
           logger.logError(`[NapCat] [${processType}] 重启Worker进程失败:`, e);
         });
@@ -281,10 +289,19 @@ async function startWorker (passQuickLogin: boolean = true, secretKey?: string, 
   });
 
   // 监听子进程退出
-  child.on('exit', (code: unknown) => {
-    const exitCode = typeof code === 'number' ? code : 0;
-    if (exitCode !== 0) {
-      logger.logError(`[NapCat] [${processType}] Worker进程退出，退出码: ${exitCode}`);
+  child.on('exit', (code: unknown, signal: unknown) => {
+    if (child !== currentWorker) return;
+    currentWorker = null;
+    const action = workerExitAction(process.platform, isRestarting || isShuttingDown, nativeReady, code);
+    if (action === 'ignore') return;
+    if (code !== 0 || signal) {
+      const reason = typeof signal === 'string' && /^SIG[A-Z]+$/.test(signal) ? signal : typeof code === 'number' ? code : 'unknown';
+      logger.logError(`[NapCat] [${processType}] Worker 退出 (${reason})`);
+    }
+    if (action === 'stop') {
+      logger.logError(`[NapCat] [${processType}] macOS 宿主或原生初始化失败，已停止自动重试`);
+      if (mayExitShell(process, false)) process.exit(MAC_HOST_EXIT);
+      return;
     }
     // 如果不是由于主动重启或关闭引起的退出，尝试自动重新拉起
     if (!isRestarting && !isShuttingDown) {
@@ -299,8 +316,9 @@ async function startWorker (passQuickLogin: boolean = true, secretKey?: string, 
       recentCrashTimestamps.push(now);
 
       if (recentCrashTimestamps.length >= MAX_CRASHES_IN_WINDOW) {
-        logger.logError(`[NapCat] [${processType}] Worker进程在 ${CRASH_TIME_WINDOW / 1000} 秒内异常退出 ${MAX_CRASHES_IN_WINDOW} 次，主进程退出`);
-        process.exit(1);
+        logger.logError(`[NapCat] [${processType}] Worker进程在 ${CRASH_TIME_WINDOW / 1000} 秒内异常退出 ${MAX_CRASHES_IN_WINDOW} 次，停止自动重试`);
+        if (mayExitShell(process, false)) process.exit(1);
+        return;
       }
 
       logger.logWarn(`[NapCat] [${processType}] Worker进程意外退出 (${recentCrashTimestamps.length}/${MAX_CRASHES_IN_WINDOW})，正在尝试重新拉起...`);
@@ -311,6 +329,10 @@ async function startWorker (passQuickLogin: boolean = true, secretKey?: string, 
     }
   });
 
+  // Keep an error listener after spawn for failed IPC and late utility errors.
+  if (process.platform === 'darwin') {
+    child.on('error', () => logger.logError(`[NapCat] [${processType}] macOS Worker 进程或通信异常`));
+  }
   // 等待进程成功 spawn
   await new Promise<void>((resolve, reject) => {
     const onSpawn = () => {
@@ -319,7 +341,7 @@ async function startWorker (passQuickLogin: boolean = true, secretKey?: string, 
     };
     const onError = (...args: unknown[]) => {
       const err = args[0] as Error;
-      logger.logError(`[NapCat] [${processType}] Worker进程启动失败:`, err);
+      if (process.platform !== 'darwin') logger.logError(`[NapCat] [${processType}] Worker进程启动失败:`, err);
       child.off('spawn', onSpawn);
       reject(err);
     };
@@ -342,6 +364,7 @@ async function startMasterProcess (): Promise<void> {
   // 启动 Worker 进程
   await startWorker();
 
+  if (!mayExitShell(process, false)) return;
   // 优雅关闭处理
   const shutdown = () => {
     isShuttingDown = true;
@@ -364,13 +387,14 @@ async function startMasterProcess (): Promise<void> {
  * 启动 Worker 进程（子进程入口）
  */
 async function startWorkerProcess (): Promise<void> {
+  if (process.platform === 'darwin') assertMacWorker();
   if (!processManager) {
     throw new Error('进程管理器未初始化');
   }
 
   // 预加载 Node Addon（如果设置了环境变量）
   const preloadAddonPath = process.env['NAPCAT_PRELOAD_NODE_ADDON_PATH'];
-  if (preloadAddonPath) {
+  if (preloadAddonPath && process.platform !== 'darwin') {
     try {
       const os = await import('os');
       process.dlopen({ exports: {} }, preloadAddonPath, os.constants.dlopen.RTLD_NOW | os.constants.dlopen.RTLD_GLOBAL);
@@ -383,7 +407,7 @@ async function startWorkerProcess (): Promise<void> {
   // 监听来自父进程的消息
   processManager.onParentMessage((msg: unknown) => {
     if (typeof msg === 'object' && msg !== null && 'type' in msg) {
-      if (msg.type === 'restart-prepare' || msg.type === 'shutdown') {
+      if ((msg.type === 'restart-prepare' || msg.type === 'shutdown') && mayExitShell(process, true)) {
         setTimeout(() => {
           process.exit(0);
         }, 100);
@@ -415,21 +439,48 @@ async function startWorkerProcess (): Promise<void> {
   });
 
   // 启动 NapCat 核心
-  await NCoreInitShell();
+  await NCoreInitShell(() => {
+    if (process.platform === 'darwin') processManager?.sendToParent({ type: 'native-ready' });
+  });
 }
 
-/**
- * 主入口
- */
+function checkMacStartup () {
+  if (process.platform !== 'darwin') return;
+  assertMacRuntime();
+  assertMacRole(process, process.env);
+  if (process.env['NAPCAT_WORKER_PROCESS'] === '1') assertMacWorker();
+}
+
+function onMacWillQuit () {
+  isShuttingDown = true;
+  const worker = currentWorker;
+  if (!worker) return;
+  try {
+    worker.kill();
+  } catch {
+    logger.logWarn('[NapCat] [Process] Worker 退出时已不可用');
+  }
+}
+
 async function main (): Promise<void> {
+  // Reject unsupported hosts before reading the local .env or creating folders.
+  checkMacStartup();
+  ENV = loadEnvironment();
+  checkMacStartup();
+  const pathWrapper = new NapCatPathWrapper();
+  logger = new LogWrapper(pathWrapper.logsPath);
+  if (!ENV.isWorkerProcess && !ENV.isMultiProcessDisabled) {
+    logger.setFileLogEnabled(false);
+  }
+
   // 单进程模式：直接启动核心
-  if (ENV.isMultiProcessDisabled) {
+  if (process.platform !== 'darwin' && ENV.isMultiProcessDisabled) {
     await NCoreInitShell();
     return;
   }
 
   // 多进程模式：初始化进程管理器
-  const result = await createProcessManager();
+  const result = await createProcessManager(onMacWillQuit);
   processManager = result.manager;
   isElectron = result.isElectron;
 
@@ -442,7 +493,18 @@ async function main (): Promise<void> {
 }
 
 // 启动应用
-main().catch((e: Error) => {
-  logger.logError('[NapCat] [Process] 启动失败:', e);
+main().catch((e: unknown) => {
+  if (process.platform === 'darwin') {
+    const incompatible = e instanceof MacHostError;
+    const reason = incompatible && /^[a-z][a-z-]{0,47}$/.test(e.reason) ? ` (${e.reason})` : '';
+    const message = incompatible ? `[NapCat] [Process] macOS 宿主不兼容，已停止启动${reason}` : '[NapCat] [Process] macOS 进程启动失败';
+    if (logger) logger.logError(message);
+    else console.error(message);
+    const worker = ENV?.isWorkerProcess ?? process.env['NAPCAT_WORKER_PROCESS'] === '1';
+    if (mayExitShell(process, worker)) process.exit(incompatible ? MAC_HOST_EXIT : 1);
+    return;
+  }
+  if (logger) logger.logError('[NapCat] [Process] 启动失败:', e);
+  else console.error('[NapCat] [Process] 启动失败:', e);
   process.exit(1);
 });

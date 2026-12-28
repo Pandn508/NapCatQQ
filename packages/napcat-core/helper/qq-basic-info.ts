@@ -1,13 +1,16 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import { macUpdateManifest, resolveMacResources, type MacResources } from './mac-resources';
+import { assertMacWorker, macMainExecutable } from './mac-host';
 import { systemPlatform } from 'napcat-common/src/system';
 import { getDefaultQQVersionConfigInfo, getQQPackageInfoPath, getQQVersionConfigPath, parseAppidFromMajor, parseAppidFromMajorV2 } from 'napcat-common/src/helper';
 import AppidTable from '@/napcat-core/external/appid.json';
 import { LogWrapper } from './log';
 import { getMajorPath } from '@/napcat-core/index';
 import { QQAppidTableType, QQPackageInfoType, QQVersionConfigType } from 'napcat-common/src/types';
-import path from 'node:path';
 
 export class QQBasicInfoWrapper {
+  readonly macResources?: MacResources;
   QQMainPath: string | undefined;
   QQPackageInfoPath: string | undefined;
   QQVersionConfigPath: string | undefined;
@@ -22,20 +25,29 @@ export class QQBasicInfoWrapper {
     // 基础目录获取
     this.context = context;
     this.QQMainPath = process.execPath;
-    if (process.platform === 'darwin' && path.basename(this.QQMainPath) === 'QQ Helper') {
-      // 实用进程特殊处理 实用进程目录和QQ差远了
-      this.QQMainPath = path.resolve(path.dirname(this.QQMainPath), '../../../../', 'MacOS', 'QQ');
+    if (process.platform === 'darwin') {
+      assertMacWorker();
+      this.QQMainPath = macMainExecutable(this.QQMainPath);
     }
     this.QQVersionConfigPath = getQQVersionConfigPath(this.QQMainPath);
-
+    if (process.platform === 'darwin') {
+      this.QQVersionConfigPath = macUpdateManifest(os.homedir(), this.QQVersionConfigPath);
+    }
     // 基础信息获取 无快更则启用默认模板填充
     this.isQuickUpdate = !!this.QQVersionConfigPath;
-    this.QQVersionConfig = this.isQuickUpdate
-      ? JSON.parse(fs.readFileSync(this.QQVersionConfigPath!).toString())
-      : getDefaultQQVersionConfigInfo();
-
-    this.QQPackageInfoPath = getQQPackageInfoPath(this.QQMainPath, this.QQVersionConfig?.curVersion);
-    this.QQPackageInfo = JSON.parse(fs.readFileSync(this.QQPackageInfoPath).toString());
+    if (process.platform === 'darwin') {
+      const resources = resolveMacResources(this.QQMainPath, this.QQVersionConfigPath, process.env);
+      this.macResources = resources;
+      this.QQVersionConfig = resources.config;
+      this.QQPackageInfoPath = resources.packagePath;
+      this.QQPackageInfo = resources.packageInfo;
+    } else {
+      this.QQVersionConfig = this.isQuickUpdate
+        ? JSON.parse(fs.readFileSync(this.QQVersionConfigPath!).toString())
+        : getDefaultQQVersionConfigInfo();
+      this.QQPackageInfoPath = getQQPackageInfoPath(this.QQMainPath, this.QQVersionConfig?.curVersion);
+      this.QQPackageInfo = JSON.parse(fs.readFileSync(this.QQPackageInfoPath).toString());
+    }
     const { appid: IQQVersionAppid, qua: IQQVersionQua } = this.getAppidV2();
     this.QQVersionAppid = IQQVersionAppid;
     this.QQVersionQua = IQQVersionQua;
@@ -108,7 +120,7 @@ export class QQBasicInfoWrapper {
     if (!this.QQMainPath) {
       throw new Error('QQMainPath未定义 无法通过Major获取Appid');
     }
-    const majorPath = getMajorPath(this.QQMainPath, QQVersion);
+    const majorPath = this.macResources?.major ?? getMajorPath(this.QQMainPath, QQVersion);
     // 优先通过 QQAppId/ 标记搜索
     const appidV2 = parseAppidFromMajorV2(majorPath);
     if (appidV2) {

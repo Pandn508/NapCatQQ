@@ -1,5 +1,7 @@
 import type { Readable } from 'stream';
 import type { fork as forkType } from 'child_process';
+import { MacHostError } from '@/napcat-core/helper/mac-resources';
+import { assertMacRole } from './worker-lifecycle';
 
 // 扩展 Process 类型以支持 parentPort
 declare global {
@@ -50,15 +52,16 @@ export interface IProcessManager {
  * Electron utilityProcess 包装器
  */
 class ElectronProcessManager implements IProcessManager {
-  private utilityProcess: {
+  private utilityProcess?: {
     fork (modulePath: string, args: string[], options: unknown): unknown;
   };
 
-  constructor (utilityProcess: { fork (modulePath: string, args: string[], options: unknown): unknown; }) {
+  constructor (utilityProcess?: { fork (modulePath: string, args: string[], options: unknown): unknown; }) {
     this.utilityProcess = utilityProcess;
   }
 
   createWorker (modulePath: string, args: string[], options: ProcessOptions): IWorkerProcess {
+    if (!this.utilityProcess?.fork) throw new Error('UtilityProcess unavailable');
     const child: any = this.utilityProcess.fork(modulePath, args, options);
 
     return {
@@ -177,7 +180,7 @@ class NodeProcessManager implements IProcessManager {
 /**
  * 检测运行环境并创建对应的进程管理器
  */
-export async function createProcessManager (): Promise<{
+export async function createProcessManager (onMacWillQuit?: () => void): Promise<{
   manager: IProcessManager;
   isElectron: boolean;
 }> {
@@ -186,9 +189,24 @@ export async function createProcessManager (): Promise<{
     process.env['ELECTRON_RUN_AS_NODE'] === undefined &&
     typeof process.versions['electron'] !== 'undefined';
 
+  if (process.platform === 'darwin') {
+    assertMacRole(process, process.env);
+    if (!isElectron) throw new MacHostError('unsupported-runtime');
+  }
   if (isElectron) {
+    // A macOS utility worker has parentPort, but the app and utilityProcess
+    // main-process APIs need not be available inside that worker.
+    if (process.platform === 'darwin' && process.parentPort) {
+      return { manager: new ElectronProcessManager(), isElectron: true };
+    }
     // @ts-ignore - electron 运行时存在但类型声明可能缺失
     const electron = await import('electron');
+    if (process.platform === 'darwin') {
+      if (typeof electron.app?.once !== 'function' || typeof electron.utilityProcess?.fork !== 'function') {
+        throw new MacHostError('utility-unavailable');
+      }
+      if (onMacWillQuit) electron.app.once('will-quit', onMacWillQuit);
+    }
     if (electron.app && !electron.app.isReady()) {
       await electron.app.whenReady();
     }

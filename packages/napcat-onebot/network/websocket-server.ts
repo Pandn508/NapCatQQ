@@ -9,7 +9,7 @@ import { IncomingMessage } from 'http';
 import { ActionMap } from '@/napcat-onebot/action';
 import { LifeCycleSubType, OB11LifeCycleEvent } from '@/napcat-onebot/event/meta/OB11LifeCycleEvent';
 import { WebsocketServerConfig } from '@/napcat-onebot/config/config';
-import { NapCatOneBot11Adapter } from '@/napcat-onebot/index';
+import { NapCatOneBot11Adapter, type OB11Return } from '@/napcat-onebot/index';
 import { IOB11NetworkAdapter } from '@/napcat-onebot/network/adapter';
 import json5 from 'json5';
 
@@ -194,7 +194,7 @@ export class OB11WebSocketServerAdapter extends IOB11NetworkAdapter<WebsocketSer
     }
     const isOpen = () => wsClient.readyState === WebSocket.OPEN;
     if (!isOpen()) return;
-    const retdata = await this.core.apis.MsgApi.delivery.withConnection(isOpen, () => action.websocketHandle(receiveData.params, echo ?? '', this.name, this.config, {
+    const retdata = await this.core.apis.MsgApi.delivery.withConnection<OB11Return<unknown>>(isOpen, () => action.websocketHandle(receiveData.params, echo ?? '', this.name, this.config, {
       send: async (data: object) => {
         await this.checkStateAndReply<unknown>({ ...OB11Response.ok(data, echo ?? '', true) }, wsClient);
       },
